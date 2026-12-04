@@ -71,7 +71,7 @@ Open your app address on the phone.
 3. The app **reads the printed header** and fills in the **subject** (EVS, English, Maths, Science, Social Studies, Hindi, Tamil, Computer, GK, …), the **type** (Test, Worksheet, Homework, Classwork), the lesson for the name, and the **test date written next to DATE:** on the sheet (handwritten too, like `17.11.26`). It says "Read from the sheet … Please check". Correct anything with the boxes at the top. If no date can be read, the **Test date** stays at today; a date you change by hand is never overwritten.
    **Page order**: when you scan several pages, the page with the school name / NAME / ROLL NO header becomes page 1, and the other pages follow the section numbers printed on them (I, II, III, IV …), whatever order you photographed them in. A page without a section heading stays right after the page you took before it. To sort again later use ⋮ → **Sort pages by section**.
 4. **Home screen**: tests are grouped by subject. Filter by subject, type, and **From / To** test date. **Clear** removes the filters.
-5. **What is removed automatically**: the app finds the printed words on the page (on the phone, offline) and keeps only the print, ruled lines, boxes and pictures. Removed: written answers (also True / False and dark pencil), ticks and crosses made by the child (in tick boxes and over the options of a question), circles, scribbles, the teacher's red marks and scores.
+5. **What is removed automatically**: the app finds the printed words on the page (on the phone, offline) and keeps only the print, ruled lines, boxes and pictures. Removed: written answers (also True / False and dark pencil), ticks and crosses made by the child (in tick boxes and over the options of a question), circles (only the circle line goes, the printed letters inside it stay), scribbles, the teacher's red marks and scores.
 6. If a page needs a touch-up, tap it (**Edit**):
    - **Auto clean** tab: **Keep only print** is the main switch. Turn it off to go back to the simpler colour and pencil cleaning.
    - **Eraser** tab: **Erase box** (keeps straight printed lines inside the box), **Erase**, **Restore** (paints back print that was removed by mistake), **Move**, **Undo**, **Hold: original**.
@@ -99,7 +99,7 @@ A web app cannot switch the printer's two-sided mode or tray by itself. That is 
 
 - Tested on your 4 sample photos: headings, underlines, boxes, the word wall and pictures are kept; most answers, True/False, ticks, crosses in boxes and all red marks are removed.
 - **Photos forwarded through WhatsApp are small and blurry.** The app reads print much better from the phone camera at full size, so scan with **New test** inside the app.
-- Where a tick or circle is drawn **through** a printed word, a letter of that word can be lost or a small piece of the tick can stay. Use **Restore** or **Erase**.
+- Where a tick or circle is drawn **through** a printed letter (for example the letter right next to a circled word), part of that letter can be lost or a small piece of the circle can stay. Use **Restore** or **Erase**.
 - Small handwriting that is the same size as the print and sits right next to printed words can be left, because the app would rather keep a little writing than delete print.
 - The subject is read from the header words; if the header does not name the subject, type it once.
 - The handwritten date is read digit by digit. Unclear digits can be misread, so check the date shown at the top (the year is taken as the latest year that is not in the future if it cannot be read).
@@ -108,7 +108,7 @@ A web app cannot switch the printer's two-sided mode or tray by itself. That is 
 ## 7. Updating the app later
 
 1. Replace the changed files in the GitHub repository (Add file → Upload files, same names) or drag the folder onto Netlify again.
-2. In `sw.js` change `worksheet-cleaner-v3` to `-v4` (then `-v5`, …) so phones pick up the new version.
+2. In `sw.js` change `worksheet-cleaner-v4` to `-v5` (then `-v6`, …) so phones pick up the new version.
 3. On the phone, close and reopen the app twice.
 
 Your saved worksheets are kept on the phone through updates. They are deleted only if you remove the app or clear the browser's site data, so print or **Save / share PDF** anything important.
