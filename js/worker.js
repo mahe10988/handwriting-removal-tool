@@ -1,0 +1,508 @@
+/* Worksheet Cleaner - image processing worker.
+ * Runs off the main thread so the phone UI stays responsive.
+ * Messages:
+ *   {cmd:'detect', image:ImageData}                       -> {corners:[[x,y]x4]} (TL,TR,BR,BL) in image px
+ *   {cmd:'warp', image:ImageData, corners, outW, outH}    -> {image:ImageData}
+ *   {cmd:'clean', image:ImageData, settings}              -> {clean:ImageData, base:ImageData, stats}
+ */
+'use strict';
+
+self.onmessage = (e) => {
+  const m = e.data;
+  try {
+    let out;
+    if (m.cmd === 'detect') out = { corners: detectPage(m.image) };
+    else if (m.cmd === 'warp') {
+      const img = warp(m.image, m.corners, m.outW, m.outH);
+      self.postMessage({ id: m.id, image: img }, [img.data.buffer]);
+      return;
+    } else if (m.cmd === 'clean') {
+      const r = clean(m.image, m.settings);
+      self.postMessage({ id: m.id, clean: r.clean, base: r.base, stats: r.stats },
+        [r.clean.data.buffer, r.base.data.buffer]);
+      return;
+    }
+    self.postMessage(Object.assign({ id: m.id }, out));
+  } catch (err) {
+    self.postMessage({ id: m.id, error: String(err && err.stack || err) });
+  }
+};
+
+/* ---------------------------------------------------------------- helpers */
+
+function toGray(img) {
+  const { data, width, height } = img;
+  const g = new Uint8ClampedArray(width * height);
+  for (let i = 0, j = 0; j < g.length; i += 4, j++) {
+    g[j] = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+  }
+  return g;
+}
+
+function otsu(g) {
+  const hist = new Float64Array(256);
+  for (let i = 0; i < g.length; i++) hist[g[i]]++;
+  const total = g.length;
+  let sum = 0;
+  for (let t = 0; t < 256; t++) sum += t * hist[t];
+  let sumB = 0, wB = 0, best = 0, thr = 128;
+  for (let t = 0; t < 256; t++) {
+    wB += hist[t]; if (!wB) continue;
+    const wF = total - wB; if (!wF) break;
+    sumB += t * hist[t];
+    const mB = sumB / wB, mF = (sum - sumB) / wF;
+    const between = wB * wF * (mB - mF) * (mB - mF);
+    if (between > best) { best = between; thr = t; }
+  }
+  return thr;
+}
+
+/* Box blur (separable, running sum) on a Float32Array. */
+function boxBlur(src, w, h, r) {
+  const tmp = new Float32Array(w * h), out = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) {
+    let acc = 0; const row = y * w;
+    for (let x = -r; x <= r; x++) acc += src[row + Math.min(w - 1, Math.max(0, x))];
+    for (let x = 0; x < w; x++) {
+      tmp[row + x] = acc / (2 * r + 1);
+      acc += src[row + Math.min(w - 1, x + r + 1)] - src[row + Math.max(0, x - r)];
+    }
+  }
+  for (let x = 0; x < w; x++) {
+    let acc = 0;
+    for (let y = -r; y <= r; y++) acc += tmp[Math.min(h - 1, Math.max(0, y)) * w + x];
+    for (let y = 0; y < h; y++) {
+      out[y * w + x] = acc / (2 * r + 1);
+      acc += tmp[Math.min(h - 1, y + r + 1) * w + x] - tmp[Math.max(0, y - r) * w + x];
+    }
+  }
+  return out;
+}
+
+/* Binary dilation with a square of radius r (separable). */
+function dilate(mask, w, h, r) {
+  if (r <= 0) return mask;
+  const tmp = new Uint8Array(w * h), out = new Uint8Array(w * h);
+  for (let y = 0; y < h; y++) {
+    const row = y * w; let last = -1e9;
+    for (let x = 0; x < w; x++) { if (mask[row + x]) last = x; if (x - last <= r) tmp[row + x] = 1; }
+    last = 1e9;
+    for (let x = w - 1; x >= 0; x--) { if (mask[row + x]) last = x; if (last - x <= r) tmp[row + x] = 1; }
+  }
+  for (let x = 0; x < w; x++) {
+    let last = -1e9;
+    for (let y = 0; y < h; y++) { if (tmp[y * w + x]) last = y; if (y - last <= r) out[y * w + x] = 1; }
+    last = 1e9;
+    for (let y = h - 1; y >= 0; y--) { if (tmp[y * w + x]) last = y; if (last - y <= r) out[y * w + x] = 1; }
+  }
+  return out;
+}
+
+/* Connected components (8-way) with union-find. Returns labels (0 = background) and count. */
+function label(mask, w, h) {
+  const parent = new Int32Array(w * h + 1);
+  const lab = new Int32Array(w * h);
+  let next = 1;
+  const find = (a) => { while (parent[a] !== a) { parent[a] = parent[parent[a]]; a = parent[a]; } return a; };
+  const unite = (a, b) => { a = find(a); b = find(b); if (a !== b) { if (a < b) parent[b] = a; else parent[a] = b; } };
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (!mask[i]) continue;
+      let l = 0;
+      const nb = [];
+      if (x > 0 && lab[i - 1]) nb.push(lab[i - 1]);
+      if (y > 0) {
+        if (lab[i - w]) nb.push(lab[i - w]);
+        if (x > 0 && lab[i - w - 1]) nb.push(lab[i - w - 1]);
+        if (x < w - 1 && lab[i - w + 1]) nb.push(lab[i - w + 1]);
+      }
+      if (!nb.length) { l = next; parent[next] = next; next++; }
+      else { l = nb[0]; for (let k = 1; k < nb.length; k++) unite(l, nb[k]); }
+      lab[i] = l;
+    }
+  }
+  // flatten to compact ids
+  const remap = new Int32Array(next);
+  let count = 0;
+  for (let l = 1; l < next; l++) { const r = find(l); if (!remap[r]) remap[r] = ++count; remap[l] = remap[r]; }
+  for (let i = 0; i < lab.length; i++) if (lab[i]) lab[i] = remap[lab[i]];
+  return { lab, count };
+}
+
+/* ------------------------------------------------------- page detection */
+
+function detectPage(img) {
+  // Work on a small copy (long side ~400px).
+  const scale = Math.min(1, 400 / Math.max(img.width, img.height));
+  const w = Math.max(1, Math.round(img.width * scale)), h = Math.max(1, Math.round(img.height * scale));
+  const g0 = toGray(img);
+  const g = new Float32Array(w * h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    g[y * w + x] = g0[Math.min(img.height - 1, Math.floor(y / scale)) * img.width + Math.min(img.width - 1, Math.floor(x / scale))];
+  }
+  // Smooth away the text so the paper becomes one bright blob.
+  const s = boxBlur(g, w, h, 3);
+  const s8 = new Uint8ClampedArray(s);
+  const thr = otsu(s8);
+  const mask = new Uint8Array(w * h);
+  for (let i = 0; i < mask.length; i++) mask[i] = s8[i] > thr ? 1 : 0;
+  const { lab, count } = label(mask, w, h);
+  const area = new Int32Array(count + 1);
+  for (let i = 0; i < lab.length; i++) area[lab[i]]++;
+  let best = 0;
+  for (let l = 1; l <= count; l++) if (area[l] > area[best] || best === 0) best = l;
+  const full = [[0, 0], [img.width, 0], [img.width, img.height], [0, img.height]];
+  if (!best || area[best] < 0.15 * w * h) return full;
+  // Corners = extreme points along the diagonals.
+  let tl = [0, 0, 1e9], tr = [0, 0, -1e9], br = [0, 0, -1e9], bl = [0, 0, 1e9];
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    if (lab[y * w + x] !== best) continue;
+    const a = x + y, d = x - y;
+    if (a < tl[2]) tl = [x, y, a];
+    if (a > br[2]) br = [x, y, a];
+    if (d > tr[2]) tr = [x, y, d];
+    if (d < bl[2]) bl = [x, y, d];
+  }
+  const inv = 1 / scale;
+  const c = [tl, tr, br, bl].map(p => [Math.min(img.width, (p[0] + 0.5) * inv), Math.min(img.height, (p[1] + 0.5) * inv)]);
+  // Sanity check: quadrilateral must be reasonably big.
+  const quadArea = Math.abs(polyArea(c));
+  if (quadArea < 0.15 * img.width * img.height) return full;
+  return c;
+}
+
+function polyArea(p) {
+  let a = 0;
+  for (let i = 0; i < p.length; i++) { const j = (i + 1) % p.length; a += p[i][0] * p[j][1] - p[j][0] * p[i][1]; }
+  return a / 2;
+}
+
+/* ------------------------------------------------------- perspective warp */
+
+// Solve 8x8 linear system for homography mapping (u,v) of output rect -> (x,y) of source quad.
+function homography(src, dst) {
+  const A = [], b = [];
+  for (let i = 0; i < 4; i++) {
+    const [u, v] = src[i], [x, y] = dst[i];
+    A.push([u, v, 1, 0, 0, 0, -u * x, -v * x]); b.push(x);
+    A.push([0, 0, 0, u, v, 1, -u * y, -v * y]); b.push(y);
+  }
+  // Gaussian elimination
+  const n = 8;
+  for (let c = 0; c < n; c++) {
+    let p = c;
+    for (let r = c + 1; r < n; r++) if (Math.abs(A[r][c]) > Math.abs(A[p][c])) p = r;
+    [A[c], A[p]] = [A[p], A[c]]; [b[c], b[p]] = [b[p], b[c]];
+    for (let r = c + 1; r < n; r++) {
+      const f = A[r][c] / A[c][c];
+      for (let k = c; k < n; k++) A[r][k] -= f * A[c][k];
+      b[r] -= f * b[c];
+    }
+  }
+  const h = new Array(n);
+  for (let r = n - 1; r >= 0; r--) {
+    let s = b[r];
+    for (let k = r + 1; k < n; k++) s -= A[r][k] * h[k];
+    h[r] = s / A[r][r];
+  }
+  return [...h, 1];
+}
+
+function warp(img, corners, outW, outH) {
+  const H = homography([[0, 0], [outW, 0], [outW, outH], [0, outH]], corners);
+  const out = new ImageData(outW, outH);
+  const od = out.data, sd = img.data, sw = img.width, sh = img.height;
+  // Rough supersampling factor: if the source region is much bigger than output, average 2x2 samples.
+  for (let v = 0; v < outH; v++) {
+    for (let u = 0; u < outW; u++) {
+      const cu = u + 0.5, cv = v + 0.5;
+      const z = H[6] * cu + H[7] * cv + 1;
+      let x = (H[0] * cu + H[1] * cv + H[2]) / z - 0.5;
+      let y = (H[3] * cu + H[4] * cv + H[5]) / z - 0.5;
+      if (x < 0) x = 0; if (y < 0) y = 0;
+      if (x > sw - 1.001) x = sw - 1.001; if (y > sh - 1.001) y = sh - 1.001;
+      const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0;
+      const i00 = (y0 * sw + x0) * 4, i10 = i00 + 4, i01 = i00 + sw * 4, i11 = i01 + 4;
+      const o = (v * outW + u) * 4;
+      for (let c = 0; c < 3; c++) {
+        const top = sd[i00 + c] + (sd[i10 + c] - sd[i00 + c]) * fx;
+        const bot = sd[i01 + c] + (sd[i11 + c] - sd[i01 + c]) * fx;
+        od[o + c] = top + (bot - top) * fy;
+      }
+      od[o + 3] = 255;
+    }
+  }
+  return out;
+}
+
+/* ---------------------------------------------------------------- cleaning */
+
+/*
+ * settings:
+ *   removeRed, removeBlue, removeGreen : bool  - remove coloured ink by colour
+ *   removePencil : bool                 - remove grey pencil strokes
+ *   pencilLevel  : 0..100               - how aggressively to treat grey as pencil (higher = more removed)
+ *   colourLevel  : 0..100               - how faint a colour counts as ink (higher = more removed)
+ *   darkness     : 0..100               - how much to darken the remaining print
+ *   keepColour   : bool                 - keep colours in printed pictures (otherwise black & white)
+ *   blankLines   : bool                 - clear handwriting written on fill-in-the-blank lines
+ *   bandHeight   : px at 200dpi         - how far above a blank line answers are cleared
+ */
+function clean(img, st) {
+  const w = img.width, h = img.height, N = w * h, d = img.data;
+
+  // 1. Estimate paper brightness per channel (illumination) and flatten shadows.
+  const bs = 16; // block size
+  const bw = Math.ceil(w / bs), bh = Math.ceil(h / bs);
+  const bgBlocks = [new Float32Array(bw * bh), new Float32Array(bw * bh), new Float32Array(bw * bh)];
+  {
+    // Per block: take a high percentile of brightness (paper), via max of luminance-sorted sample.
+    for (let by = 0; by < bh; by++) for (let bx = 0; bx < bw; bx++) {
+      const hist = new Uint16Array(256);
+      const sumC = [new Float32Array(256), new Float32Array(256), new Float32Array(256)];
+      let n = 0;
+      for (let y = by * bs; y < Math.min(h, by * bs + bs); y += 2) for (let x = bx * bs; x < Math.min(w, bx * bs + bs); x += 2) {
+        const i = (y * w + x) * 4;
+        const L = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+        hist[L]++; sumC[0][L] += d[i]; sumC[1][L] += d[i + 1]; sumC[2][L] += d[i + 2]; n++;
+      }
+      // average of the brightest 25% of samples
+      let need = Math.max(1, n * 0.25), got = 0; const acc = [0, 0, 0];
+      for (let L = 255; L >= 0 && got < need; L--) {
+        if (!hist[L]) continue;
+        const take = Math.min(hist[L], need - got);
+        const f = take / hist[L];
+        acc[0] += sumC[0][L] * f; acc[1] += sumC[1][L] * f; acc[2] += sumC[2][L] * f; got += take;
+      }
+      const k = by * bw + bx;
+      for (let c = 0; c < 3; c++) bgBlocks[c][k] = acc[c] / got;
+    }
+  }
+  // Blocks covered by big dark areas (pictures, filled shapes) give a wrong paper estimate.
+  // Mark blocks much darker than the brightest paper around them as invalid and fill them
+  // in from valid neighbours, then smooth.
+  const bg = bgBlocks.map(b => {
+    const R = 12, lm = new Float32Array(bw * bh);
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      let mx = 0;
+      for (let yy = Math.max(0, y - R); yy <= Math.min(bh - 1, y + R); yy++)
+        for (let xx = Math.max(0, x - R); xx <= Math.min(bw - 1, x + R); xx++) if (b[yy * bw + xx] > mx) mx = b[yy * bw + xx];
+      lm[y * bw + x] = mx;
+    }
+    let m = new Float32Array(bw * bh), valid = new Uint8Array(bw * bh);
+    for (let k = 0; k < m.length; k++) { if (b[k] >= 0.75 * lm[k]) { valid[k] = 1; m[k] = b[k]; } }
+    for (let it = 0; it < bw + bh; it++) {
+      let changed = false; const nv = valid.slice(), nm = m.slice();
+      for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+        const k = y * bw + x; if (valid[k]) continue;
+        let s2 = 0, n = 0;
+        if (x > 0 && valid[k - 1]) { s2 += m[k - 1]; n++; }
+        if (x < bw - 1 && valid[k + 1]) { s2 += m[k + 1]; n++; }
+        if (y > 0 && valid[k - bw]) { s2 += m[k - bw]; n++; }
+        if (y < bh - 1 && valid[k + bw]) { s2 += m[k + bw]; n++; }
+        if (n) { nm[k] = s2 / n; nv[k] = 1; changed = true; }
+      }
+      m = nm; valid = nv; if (!changed) break;
+    }
+    for (let k = 0; k < m.length; k++) if (!valid[k]) m[k] = lm[k];
+    return boxBlur(m, bw, bh, 2);
+  });
+  const bgAt = (c, x, y) => {
+    const fx = Math.min(bw - 1.001, Math.max(0, x / bs - 0.5)), fy = Math.min(bh - 1.001, Math.max(0, y / bs - 0.5));
+    const x0 = fx | 0, y0 = fy | 0, ax = fx - x0, ay = fy - y0, b = bg[c];
+    const x1 = Math.min(bw - 1, x0 + 1), y1 = Math.min(bh - 1, y0 + 1);
+    const t = b[y0 * bw + x0] + (b[y0 * bw + x1] - b[y0 * bw + x0]) * ax;
+    const u = b[y1 * bw + x0] + (b[y1 * bw + x1] - b[y1 * bw + x0]) * ax;
+    return Math.max(40, t + (u - t) * ay);
+  };
+
+  // Normalised colour image (paper -> 255).
+  const R = new Uint8ClampedArray(N), G = new Uint8ClampedArray(N), B = new Uint8ClampedArray(N), L = new Uint8ClampedArray(N);
+  for (let y = 0; y < h; y++) {
+    // compute bg at row level every 4 px to save time
+    for (let x = 0; x < w; x++) {
+      const k = y * w + x, i = k * 4;
+      const r = d[i] * 255 / bgAt(0, x, y), g = d[i + 1] * 255 / bgAt(1, x, y), b = d[i + 2] * 255 / bgAt(2, x, y);
+      R[k] = r; G[k] = g; B[k] = b;
+      L[k] = (R[k] * 77 + G[k] * 150 + B[k] * 29) >> 8;
+    }
+  }
+
+  // 2. Coloured ink mask (red / blue / green) by hue and saturation.
+  const colMin = 70 - (st.colourLevel ?? 50) * 0.5;       // chroma threshold 70..20
+  const inkMask = new Uint8Array(N);
+  let inkCount = 0;
+  if (st.removeRed || st.removeBlue || st.removeGreen) {
+    for (let k = 0; k < N; k++) {
+      const r = R[k], g = G[k], b = B[k];
+      const mx = Math.max(r, g, b), mn = Math.min(r, g, b), ch = mx - mn;
+      if (ch < colMin) continue;
+      // very dark pixels are printed black even if slightly tinted
+      if (mx < 60) continue;
+      let hue;
+      if (mx === r) hue = 60 * (((g - b) / ch) % 6);
+      else if (mx === g) hue = 60 * ((b - r) / ch + 2);
+      else hue = 60 * ((r - g) / ch + 4);
+      if (hue < 0) hue += 360;
+      const isRed = hue >= 320 || hue <= 30;     // red, pink, orange-red
+      const isBlue = hue >= 190 && hue <= 280;   // blue / violet ball-pen
+      const isGreen = hue >= 80 && hue <= 170;
+      if ((st.removeRed && isRed) || (st.removeBlue && isBlue) || (st.removeGreen && isGreen)) { inkMask[k] = 1; inkCount++; }
+    }
+  }
+  // Grow the ink mask a little to swallow the faint anti-aliased edge of each stroke,
+  // but only onto pixels that are not strong black print.
+  const inkGrown = dilate(inkMask, w, h, 2);
+
+  // 3. Pencil mask.
+  const pl = st.pencilLevel ?? 50;
+  const darkCut = Math.round(140 - pl * 0.9);  // 140..50: darker than this = printed ink core
+  const paperCut = 225;                         // lighter than this = paper
+  const pencil = new Uint8Array(N);
+  let pencilCount = 0;
+  if (st.removePencil) {
+    // Lightly smoothed brightness so sensor noise does not create fake "dark" specks.
+    const Ls = boxBlur(Float32Array.from(L), w, h, 1);
+    const core0 = new Uint8Array(N), ink = new Uint8Array(N);
+    for (let k = 0; k < N; k++) {
+      if (inkGrown[k]) continue;
+      if (L[k] < paperCut) ink[k] = 1;
+      if (Ls[k] < darkCut) core0[k] = 1;
+    }
+    // Drop tiny dark specks (noise / dark spots inside pencil strokes).
+    const cl = label(core0, w, h);
+    const carea = new Int32Array(cl.count + 1);
+    for (let k = 0; k < N; k++) carea[cl.lab[k]]++;
+    const core = new Uint8Array(N);
+    for (let k = 0; k < N; k++) if (core0[k] && carea[cl.lab[k]] >= 10) core[k] = 1;
+    // Solid areas (printed grey pictures, shaded boxes) are never treated as pencil strokes.
+    const dens = boxBlur(Float32Array.from(ink), w, h, 7);
+    // (a) component rule: strokes with (almost) no dark core are pencil.
+    const { lab, count } = label(ink, w, h);
+    const tot = new Int32Array(count + 1), dark = new Int32Array(count + 1), dark0 = new Int32Array(count + 1);
+    for (let k = 0; k < N; k++) { const l = lab[k]; if (l) { tot[l]++; if (core[k]) dark[l]++; if (core0[k]) dark0[l]++; } }
+    const minFrac = 0.02 + pl * 0.002;           // share of dark pixels a big stroke needs to count as print
+    const isPencilComp = new Uint8Array(count + 1);
+    for (let l = 1; l <= count; l++) {
+      if (tot[l] < 300) { isPencilComp[l] = dark0[l] === 0 ? 1 : 2; } // 2 = small print mark (dot, colon), keep whole
+      else if (dark[l] < minFrac * tot[l]) isPencilComp[l] = 1;
+    }
+    // (b) pixel rule: grey pixels far from any dark core are pencil.
+    const nearCore = dilate(core, w, h, 2);
+    for (let k = 0; k < N; k++) {
+      if (!ink[k] || dens[k] > 0.6) continue;
+      const pc = isPencilComp[lab[k]];
+      if (pc === 2) continue;
+      if (pc === 1 || !nearCore[k]) { pencil[k] = 1; pencilCount++; }
+    }
+  }
+
+  // 3b. Answers written on fill-in-the-blank lines ("_______").
+  // Find long thin horizontal printed lines and clear the handwriting in a band just above
+  // (and slightly below) each one, keeping the line itself. Box edges are skipped.
+  const answerMask = new Uint8Array(N);
+  let answerLines = 0;
+  if (st.blankLines) {
+    const scale = w / 1654;                       // tuned at 200 dpi A4
+    const minLen = Math.round(110 * scale), maxThick = Math.max(3, Math.round(9 * scale));
+    const bandUp = Math.round((st.bandHeight ?? 80) * scale), bandDown = Math.round(26 * scale);
+    const dark = new Uint8Array(N);
+    for (let k = 0; k < N; k++) if (L[k] < 150 && !inkGrown[k]) dark[k] = 1;
+    // horizontal runs (tolerate 3 px gaps) -> per-row segments
+    const segs = [];
+    for (let y = 0; y < h; y++) {
+      let x = 0; const row = y * w;
+      while (x < w) {
+        if (!dark[row + x]) { x++; continue; }
+        let x1 = x, gap = 0, end = x;
+        while (x1 < w && gap <= 3) { if (dark[row + x1]) { end = x1; gap = 0; } else gap++; x1++; }
+        if (end - x + 1 >= minLen) segs.push([y, x, end]);
+        x = end + 1;
+      }
+    }
+    // group overlapping segments in neighbouring rows into lines
+    const lines = [];
+    let open = [];
+    for (const [y, a, b] of segs) {
+      open = open.filter(l => l.y1 >= y - 1);
+      let hit = null;
+      for (const l of open) if (l.y1 >= y - 1 && a <= l.lastB + 8 && b >= l.lastA - 8) { hit = l; break; }
+      if (hit) { hit.y1 = y; hit.x0 = Math.min(hit.x0, a); hit.x1 = Math.max(hit.x1, b); hit.rows.push([y, a, b]); hit.lastA = a; hit.lastB = b; }
+      else { const l = { y0: y, y1: y, x0: a, x1: b, lastA: a, lastB: b, rows: [[y, a, b]] }; lines.push(l); open.push(l); }
+    }
+    const lineMask = new Uint8Array(N);
+    const colInk = (x, ya, yb) => { // share of rows with ink in a 5px wide column strip
+      let n = 0, t = 0;
+      for (let y = Math.max(0, ya); y <= Math.min(h - 1, yb); y++) {
+        t++; for (let dx = -2; dx <= 2; dx++) { const xx = x + dx; if (xx >= 0 && xx < w && dark[y * w + xx]) { n++; break; } }
+      }
+      return t ? n / t : 0;
+    };
+    for (const l of lines) {
+      let px = 0; for (const r of l.rows) px += r[2] - r[1] + 1;
+      if (px / (l.x1 - l.x0 + 1) > maxThick) continue;        // thick bar, not an answer line
+      for (const [y, a, b] of l.rows) for (let x = a; x <= b; x++) lineMask[y * w + x] = 1;
+      // skip box edges: a vertical stroke rising from / falling below either end of the line
+      // (search a little to both sides, for boxes with rounded corners)
+      const up = Math.round(40 * scale), reach = Math.round(24 * scale);
+      let yL = l.y0, yR = l.y0;   // line height at its left / right end (lines may slope)
+      for (const r of l.rows) { if (r[1] <= l.x0 + 2) yL = r[0]; if (r[2] >= l.x1 - 2) yR = r[0]; }
+      let edge = 0;
+      for (let o = -reach; o <= reach && edge <= 0.8; o += 2) {
+        edge = Math.max(edge,
+          colInk(l.x0 + o, yL - up, yL - 6), colInk(l.x1 - o, yR - up, yR - 6),
+          colInk(l.x0 + o, yL + 6, yL + up), colInk(l.x1 - o, yR + 6, yR + up));
+      }
+      if (edge > 0.8) continue;
+      if (l.x1 - l.x0 > 0.85 * w) continue;                    // full-width rule, not a blank
+      const m = Math.round(3 * scale);
+      // What is written above the line? Printed (underlined) words are darker and crisper
+      // than pencil / pen answers. Look at the darkest fifth of the ink in the band.
+      const hist = new Uint32Array(256); let inkN = 0;
+      for (let y = Math.max(0, l.y0 - bandUp); y < l.y0 - 2; y++)
+        for (let x = Math.max(0, l.x0); x <= Math.min(w - 1, l.x1); x++) {
+          const k = y * w + x; if (L[k] < paperCut - 40 && !inkGrown[k]) { hist[L[k]]++; inkN++; }
+        }
+      let acc = 0, p20 = 255;
+      for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= inkN * 0.2) { p20 = v; break; } }
+      l.p20 = p20; l.inkN = inkN;
+      if (inkN > 30 && p20 < (st.printDark ?? 45)) continue;   // looks like an underlined printed word
+      l.answer = true; answerLines++;
+      for (let y = Math.max(0, l.y0 - bandUp); y <= Math.min(h - 1, l.y1 + bandDown); y++)
+        for (let x = Math.max(0, l.x0 - m); x <= Math.min(w - 1, l.x1 + m); x++) answerMask[y * w + x] = 1;
+    }
+    // keep the line pixels themselves (thickened by 1px)
+    const keepLine = dilate(lineMask, w, h, 1);
+    for (let k = 0; k < N; k++) if (answerMask[k] && (keepLine[k] || L[k] >= paperCut)) answerMask[k] = 0;
+  }
+
+  // 4. Compose outputs.
+  const dk = (st.darkness ?? 50) / 100;
+  const tone = new Uint8ClampedArray(256);
+  for (let v = 0; v < 256; v++) {
+    // clean white paper, deepen dark print
+    let t = (v - 40) / (paperCut - 10 - 40);
+    t = Math.min(1, Math.max(0, t));
+    t = Math.pow(t, 1 + dk * 1.5);
+    tone[v] = Math.round(t * 255);
+  }
+  const clean = new ImageData(w, h), base = new ImageData(w, h);
+  const cd = clean.data, bd = base.data;
+  const keep = !!st.keepColour;
+  for (let k = 0; k < N; k++) {
+    const i = k * 4;
+    let r, g, b;
+    if (keep) {
+      const t = tone[L[k]] / Math.max(1, L[k]);
+      r = R[k] * t; g = G[k] * t; b = B[k] * t;
+      if (L[k] >= paperCut - 10) r = g = b = 255;
+    } else { r = g = b = tone[L[k]]; }
+    bd[i] = r; bd[i + 1] = g; bd[i + 2] = b; bd[i + 3] = 255;
+    const erase = (inkGrown[k] && (inkMask[k] || L[k] > 110)) || pencil[k] || answerMask[k];
+    if (erase) { cd[i] = cd[i + 1] = cd[i + 2] = 255; }
+    else { cd[i] = r; cd[i + 1] = g; cd[i + 2] = b; }
+    cd[i + 3] = 255;
+  }
+  return { clean, base, stats: { inkPixels: inkCount, pencilPixels: pencilCount, answerLines } };
+}
