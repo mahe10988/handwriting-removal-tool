@@ -136,7 +136,10 @@ function detectPage(img) {
   // Work on a small copy (long side ~400px).
   const scale = Math.min(1, 400 / Math.max(img.width, img.height));
   const w = Math.max(1, Math.round(img.width * scale)), h = Math.max(1, Math.round(img.height * scale));
-  const g0 = toGray(img);
+  // "Whiteness" = darkest colour channel: white paper is high, a yellow / brown / coloured
+  // table is low even when it is bright.
+  const g0 = new Uint8ClampedArray(img.width * img.height);
+  for (let i = 0, j = 0; j < g0.length; i += 4, j++) g0[j] = Math.min(img.data[i], img.data[i + 1], img.data[i + 2]);
   const g = new Float32Array(w * h);
   for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
     g[y * w + x] = g0[Math.min(img.height - 1, Math.floor(y / scale)) * img.width + Math.min(img.width - 1, Math.floor(x / scale))];
@@ -234,6 +237,54 @@ function warp(img, corners, outW, outH) {
     }
   }
   return out;
+}
+
+
+/* Straight printed lines (underlines, blanks, table and box borders) and small closed boxes
+ * (tick boxes). Runs may drift by a pixel per step so slightly tilted lines still count. */
+function findLines(ink, w, h, printH) {
+  const N = w * h;
+  // ink smeared by one pixel across the run direction
+  const inkV = new Uint8Array(N), inkH = new Uint8Array(N);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    const k = y * w + x;
+    if (ink[k] || (y > 0 && ink[k - w]) || (y < h - 1 && ink[k + w])) inkV[k] = 1;
+    if (ink[k] || (x > 0 && ink[k - 1]) || (x < w - 1 && ink[k + 1])) inkH[k] = 1;
+  }
+  // straight lines: horizontal / vertical runs
+  const longRun = Math.round(2.6 * printH), shortRun = Math.round(0.9 * printH);
+  const hRun = new Uint8Array(N), vRun = new Uint8Array(N), lineKeep = new Uint8Array(N);
+  const runs = (along, across, idx, mark, src) => {
+    for (let a = 0; a < across; a++) {
+    let i = 0;
+    while (i < along) {
+      if (!src[idx(a, i)]) { i++; continue; }
+      let e = i, gap = 0, j = i;
+      while (j < along && gap <= 2) { if (src[idx(a, j)]) { e = j; gap = 0; } else gap++; j++; }
+      const len = e - i + 1;
+      if (len >= shortRun) for (let t = i; t <= e; t++) { const k = idx(a, t); if (!ink[k]) continue; mark[k] = 1; if (len >= longRun) lineKeep[k] = 1; }
+      i = e + 1;
+    }
+    }
+  };
+  runs(w, h, (y, x) => y * w + x, hRun, inkV);
+  runs(h, w, (x, y) => y * w + x, vRun, inkH);
+  { // short runs count only when they make a small closed box (tick boxes)
+    const rm = new Uint8Array(N);
+    for (let k = 0; k < N; k++) if ((hRun[k] || vRun[k]) && !lineKeep[k]) rm[k] = 1;
+    const { lab, count } = label(rm, w, h);
+    const x0 = new Int32Array(count + 1).fill(1e9), y0 = new Int32Array(count + 1).fill(1e9), x1 = new Int32Array(count + 1).fill(-1), y1 = new Int32Array(count + 1).fill(-1);
+    for (let k = 0; k < N; k++) { const l = lab[k]; if (!l) continue; const x = k % w, y = (k / w) | 0; if (x < x0[l]) x0[l] = x; if (x > x1[l]) x1[l] = x; if (y < y0[l]) y0[l] = y; if (y > y1[l]) y1[l] = y; }
+    const side = new Uint8Array(count + 1), t = Math.max(3, Math.round(printH * 0.2));
+    for (let k = 0; k < N; k++) {
+    const l = lab[k]; if (!l) continue; const x = k % w, y = (k / w) | 0;
+    if (hRun[k]) { if (y - y0[l] <= t) side[l] |= 1; if (y1[l] - y <= t) side[l] |= 2; }
+    if (vRun[k]) { if (x - x0[l] <= t) side[l] |= 4; if (x1[l] - x <= t) side[l] |= 8; }
+    }
+    for (let k = 0; k < N; k++) { const l = lab[k]; if (l && side[l] === 15) lineKeep[k] = 1; }
+  }
+  for (let k = 0; k < N; k++) if (!ink[k]) { lineKeep[k] = 0; }
+  return dilate(lineKeep, w, h, 1);
 }
 
 /* ---------------------------------------------------------------- cleaning */
@@ -398,6 +449,25 @@ function clean(img, st) {
     }
   }
 
+  // 3a. Printed words found by text recognition (optional, from the main thread).
+  const hasWords = Array.isArray(st.words) && st.words.length > 5 && st.keepPrintOnly !== false;
+  let printH = Math.round(30 * w / 1654), strong = null, rowsP = [];
+  if (hasWords) {
+    const conf = st.words.filter(q => q[4] >= 60 && q[3] - q[1] > 4);
+    const hs = conf.map(q => q[3] - q[1]).sort((a, b) => a - b);
+    if (hs.length) printH = hs[hs.length >> 1];
+    rowsP = conf.filter(q => q[3] - q[1] < 2.2 * printH).map(q => ({ cy: (q[1] + q[3]) / 2, h: q[3] - q[1] }));
+    strong = new Uint8Array(N);
+    const pad = Math.max(2, Math.round(printH * 0.12));
+    for (const q of conf) {
+      if (q[3] - q[1] >= 1.8 * printH) continue;   // big neat handwriting can be read too; big print is kept by rowFit
+      for (let y = Math.max(0, q[1] - pad); y <= Math.min(h - 1, q[3] + pad); y++)
+        for (let x = Math.max(0, q[0] - pad); x <= Math.min(w - 1, q[2] + pad); x++) strong[y * w + x] = 1;
+    }
+  }
+  // Is something of height hh centred at cy sitting on a row of printed text, at print size?
+  const rowFit = (cy, hh) => rowsP.some(r => Math.abs(r.cy - cy) < 0.5 * r.h && hh <= 1.3 * r.h);
+
   // 3b. Answers written on fill-in-the-blank lines ("_______").
   // Find long thin horizontal printed lines and clear the handwriting in a band just above
   // (and slightly below) each one, keeping the line itself. Box edges are skipped.
@@ -405,8 +475,8 @@ function clean(img, st) {
   let answerLines = 0;
   if (st.blankLines) {
     const scale = w / 1654;                       // tuned at 200 dpi A4
-    const minLen = Math.round(110 * scale), maxThick = Math.max(3, Math.round(9 * scale));
-    const bandUp = Math.round((st.bandHeight ?? 80) * scale), bandDown = Math.round(26 * scale);
+    const minLen = Math.round(80 * scale), maxThick = Math.max(3, Math.round(9 * scale));
+    const bandUp = Math.round((st.bandHeight ?? 80) * scale), bandDown = hasWords ? 0 : Math.round(16 * scale);
     const dark = new Uint8Array(N);
     for (let k = 0; k < N; k++) if (L[k] < 150 && !inkGrown[k]) dark[k] = 1;
     // horizontal runs (tolerate 3 px gaps) -> per-row segments
@@ -432,10 +502,12 @@ function clean(img, st) {
       else { const l = { y0: y, y1: y, x0: a, x1: b, lastA: a, lastB: b, rows: [[y, a, b]] }; lines.push(l); open.push(l); }
     }
     const lineMask = new Uint8Array(N);
+    // Box borders are straight; a tall handwritten letter at the start of a blank is not.
+    const edgeSrc = hasWords ? findLines(dark, w, h, printH) : dark;
     const colInk = (x, ya, yb) => { // share of rows with ink in a 5px wide column strip
       let n = 0, t = 0;
       for (let y = Math.max(0, ya); y <= Math.min(h - 1, yb); y++) {
-        t++; for (let dx = -2; dx <= 2; dx++) { const xx = x + dx; if (xx >= 0 && xx < w && dark[y * w + xx]) { n++; break; } }
+        t++; for (let dx = -2; dx <= 2; dx++) { const xx = x + dx; if (xx >= 0 && xx < w && edgeSrc[y * w + xx]) { n++; break; } }
       }
       return t ? n / t : 0;
     };
@@ -448,11 +520,22 @@ function clean(img, st) {
       const up = Math.round(40 * scale), reach = Math.round(24 * scale);
       let yL = l.y0, yR = l.y0;   // line height at its left / right end (lines may slope)
       for (const r of l.rows) { if (r[1] <= l.x0 + 2) yL = r[0]; if (r[2] >= l.x1 - 2) yR = r[0]; }
+      // a stroke beyond the end of the line only counts if the line runs into it (a corner),
+      // not a separate border a little further on
+      const joined = (xa, xb, y) => {
+        for (let x = Math.min(xa, xb); x <= Math.max(xa, xb); x++) {
+          if (x < 0 || x >= w) return false;
+          let hit = false;
+          for (let yy = Math.max(0, y - reach); yy <= Math.min(h - 1, y + reach) && !hit; yy++) if (dark[yy * w + x]) hit = true;
+          if (!hit) return false;
+        }
+        return true;
+      };
       let edge = 0;
       for (let o = -reach; o <= reach && edge <= 0.8; o += 2) {
-        edge = Math.max(edge,
-          colInk(l.x0 + o, yL - up, yL - 6), colInk(l.x1 - o, yR - up, yR - 6),
-          colInk(l.x0 + o, yL + 6, yL + up), colInk(l.x1 - o, yR + 6, yR + up));
+        const okL = o >= 0 || joined(l.x0 + o, l.x0, yL), okR = o >= 0 || joined(l.x1, l.x1 - o, yR);
+        if (okL) edge = Math.max(edge, colInk(l.x0 + o, yL - up, yL - 6), colInk(l.x0 + o, yL + 6, yL + up));
+        if (okR) edge = Math.max(edge, colInk(l.x1 - o, yR - up, yR - 6), colInk(l.x1 - o, yR + 6, yR + up));
       }
       if (edge > 0.8) continue;
       if (l.x1 - l.x0 > 0.85 * w) continue;                    // full-width rule, not a blank
@@ -467,7 +550,24 @@ function clean(img, st) {
       let acc = 0, p20 = 255;
       for (let v = 0; v < 256; v++) { acc += hist[v]; if (acc >= inkN * 0.2) { p20 = v; break; } }
       l.p20 = p20; l.inkN = inkN;
-      if (inkN > 30 && p20 < (st.printDark ?? 45)) continue;   // looks like an underlined printed word
+      // Without text recognition: skip lines whose writing looks like dark, crisp print.
+      // With text recognition the printed words are protected word by word below instead.
+      if (!hasWords && inkN > 30 && p20 < (st.printDark ?? 45)) continue;
+      if (hasWords) {
+        // Underlined printed text (headings, underlined words) is not a blank to fill in:
+        // check how much of the line has recognised print-size words sitting on it.
+        const segs2 = [];
+        for (const q of st.words) {
+          const hh = q[3] - q[1];
+          if (q[3] < l.y0 - 0.7 * printH || q[3] > l.y1 + 0.5 * printH || q[2] < l.x0 || q[0] > l.x1) continue;
+          if (!(q[4] >= 60 || rowFit((q[1] + q[3]) / 2, hh)) || hh > 1.5 * printH) continue;
+          segs2.push([Math.max(l.x0, q[0]), Math.min(l.x1, q[2])]);
+        }
+        segs2.sort((a, b) => a[0] - b[0]);
+        let cov = 0, end = -1;
+        for (const [a0, a1] of segs2) { if (a1 <= end) continue; cov += a1 - Math.max(a0, end + 1) + 1; end = a1; }
+        if (cov > 0.45 * (l.x1 - l.x0 + 1)) continue;
+      }
       l.answer = true; answerLines++;
       for (let y = Math.max(0, l.y0 - bandUp); y <= Math.min(h - 1, l.y1 + bandDown); y++)
         for (let x = Math.max(0, l.x0 - m); x <= Math.min(w - 1, l.x1 + m); x++) answerMask[y * w + x] = 1;
@@ -475,6 +575,65 @@ function clean(img, st) {
     // keep the line pixels themselves (thickened by 1px)
     const keepLine = dilate(lineMask, w, h, 1);
     for (let k = 0; k < N; k++) if (answerMask[k] && (keepLine[k] || L[k] >= paperCut)) answerMask[k] = 0;
+  }
+
+
+  // 3c. "Keep only the print" (needs the printed words from text recognition).
+  // Everything that is not printed text, a straight printed line / box, or a picture is treated
+  // as writing and removed: True/False answers, dark pencil, ticks, crosses, circles, scribbles.
+  let smartErase = null;
+  if (hasWords) {
+    const ink = new Uint8Array(N);
+    for (let k = 0; k < N; k++) if (L[k] < 200 && !inkGrown[k]) ink[k] = 1;
+    const keepL = findLines(ink, w, h, printH);
+    // judge the remaining ink blob by blob (lines removed so letters do not merge with underlines)
+    const rest = new Uint8Array(N);
+    for (let k = 0; k < N; k++) if (ink[k] && !keepL[k]) rest[k] = 1;
+    const { lab, count } = label(rest, w, h);
+    const x0 = new Int32Array(count + 1).fill(1e9), y0 = new Int32Array(count + 1).fill(1e9), x1 = new Int32Array(count + 1).fill(-1), y1 = new Int32Array(count + 1).fill(-1);
+    const cnt = new Int32Array(count + 1), inS = new Int32Array(count + 1), inBand = new Int32Array(count + 1);
+    for (let k = 0; k < N; k++) {
+      const l = lab[k]; if (!l) continue; const x = k % w, y = (k / w) | 0;
+      if (x < x0[l]) x0[l] = x; if (x > x1[l]) x1[l] = x; if (y < y0[l]) y0[l] = y; if (y > y1[l]) y1[l] = y;
+      cnt[l]++; if (strong[k]) inS[l]++; if (answerMask[k]) inBand[l]++;
+    }
+    const keepC = new Uint8Array(count + 1), picture = new Uint8Array(N);
+    const big = 3.6 * printH;
+    for (let l = 1; l <= count; l++) {
+      const bw2 = x1[l] - x0[l] + 1, bh2 = y1[l] - y0[l] + 1;
+      if (bw2 >= big && bh2 >= big && cnt[l] > 0.02 * bw2 * bh2) {          // a drawing / logo
+        for (let y = y0[l]; y <= y1[l]; y++) for (let x = x0[l]; x <= x1[l]; x++) picture[y * w + x] = 1;
+        keepC[l] = 1; continue;
+      }
+      if (inS[l] >= 0.3 * cnt[l] && bh2 <= 1.6 * printH) { keepC[l] = 1; continue; }   // part of a printed word
+      if (inBand[l] > 0.2 * cnt[l]) continue;                                 // written on a blank line
+      if (rowFit((y0[l] + y1[l]) / 2, bh2) && bw2 <= 4 * printH) keepC[l] = 1; // print-size mark on a print row
+    }
+    // Text rows of print: where a circle or tick runs through printed letters, keep the part that
+    // lies inside the text row so the letters survive (only the loops above / below go).
+    const rowMask = new Uint8Array(N);
+    for (const q of st.words) {
+      const hh = q[3] - q[1];
+      if (q[4] < 60 || hh >= 1.8 * printH) continue;
+      const cy = (q[1] + q[3]) / 2, r = 0.42 * hh;
+      for (let y = Math.max(0, Math.round(cy - r)); y <= Math.min(h - 1, Math.round(cy + r)); y++)
+        for (let x = Math.max(0, q[0] - hh); x <= Math.min(w - 1, q[2] + hh); x++) rowMask[y * w + x] = 1;
+    }
+    smartErase = new Uint8Array(N);
+    for (let k = 0; k < N; k++) {
+      if (!rest[k] || picture[k] || keepC[lab[k]]) continue;
+      if (strong[k]) continue;
+      const l = lab[k];
+      if (rowMask[k] && !answerMask[k] && inBand[l] <= 0.2 * cnt[l] && y1[l] - y0[l] <= 3 * printH) continue;
+      smartErase[k] = 1;
+    }
+  }
+
+  let ocrLines = null;
+  if (st.forOcr) {
+    const ink = new Uint8Array(N);
+    for (let k = 0; k < N; k++) if (L[k] < 200 && !inkGrown[k]) ink[k] = 1;
+    ocrLines = findLines(ink, w, h, printH);
   }
 
   // 4. Compose outputs.
@@ -499,10 +658,10 @@ function clean(img, st) {
       if (L[k] >= paperCut - 10) r = g = b = 255;
     } else { r = g = b = tone[L[k]]; }
     bd[i] = r; bd[i + 1] = g; bd[i + 2] = b; bd[i + 3] = 255;
-    const erase = (inkGrown[k] && (inkMask[k] || L[k] > 110)) || pencil[k] || answerMask[k];
-    if (erase) { cd[i] = cd[i + 1] = cd[i + 2] = 255; }
+    const erase = (inkMask[k] || (inkGrown[k] && L[k] > 110 && !(strong && strong[k]))) || (smartErase ? smartErase[k] : (pencil[k] || answerMask[k]));
+    if (erase || (ocrLines && ocrLines[k])) { cd[i] = cd[i + 1] = cd[i + 2] = 255; }
     else { cd[i] = r; cd[i + 1] = g; cd[i + 2] = b; }
     cd[i + 3] = 255;
   }
-  return { clean, base, stats: { inkPixels: inkCount, pencilPixels: pencilCount, answerLines } };
+  return { clean, base, stats: { inkPixels: inkCount, pencilPixels: pencilCount, answerLines, printH, smart: !!smartErase } };
 }
