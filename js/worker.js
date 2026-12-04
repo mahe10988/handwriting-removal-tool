@@ -98,6 +98,152 @@ function dilate(mask, w, h, r) {
   return out;
 }
 
+/* A pen circle drawn round printed letters: the component is a closed (or nearly closed) loop.
+   Returns a mask (bbox-local, width bw) of the loop stroke only, or null when the component
+   has no hole. Letters touching the loop on the inside keep everything but the touching edge. */
+function ringOf(lab, l, w, bx0, by0, bx1, by1, gap, printH, rowCy) {
+  const P = gap + 2, bw = bx1 - bx0 + 1 + 2 * P, bh = by1 - by0 + 1 + 2 * P, n = bw * bh;
+  const C = new Uint8Array(n);
+  for (let y = by0; y <= by1; y++) for (let x = bx0; x <= bx1; x++)
+    if (lab[y * w + x] === l) C[(y - by0 + P) * bw + (x - bx0 + P)] = 1;
+  // close small gaps in the loop, then find the outside by flood fill from the border
+  const D = new Uint8Array(n);
+  for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+    if (!C[y * bw + x]) continue;
+    for (let dy = -gap; dy <= gap; dy++) for (let dx = -gap; dx <= gap; dx++) {
+      const xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < bw && yy < bh && dx * dx + dy * dy <= gap * gap) D[yy * bw + xx] = 1;
+    }
+  }
+  const dist = new Int32Array(n).fill(-1), q = new Int32Array(n);
+  let qh = 0, qt = 0;
+  for (let x = 0; x < bw; x++) for (const y of [0, bh - 1]) { const k = y * bw + x; if (!D[k] && dist[k] < 0) { dist[k] = 0; q[qt++] = k; } }
+  for (let y = 0; y < bh; y++) for (const x of [0, bw - 1]) { const k = y * bw + x; if (!D[k] && dist[k] < 0) { dist[k] = 0; q[qt++] = k; } }
+  while (qh < qt) { const k = q[qh++], x = k % bw, y = (k / bw) | 0;
+    for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) { const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= bw || yy >= bh) continue;
+      const r = yy * bw + xx; if (!D[r] && dist[r] < 0) { dist[r] = 0; q[qt++] = r; } } }
+  const cw = bx1 - bx0 + 1, ch = by1 - by0 + 1;
+  // stroke width: median horizontal run of the component
+  const runs = [];
+  for (let y = 0; y < bh; y++) { let r = 0; for (let x = 0; x <= bw; x++) { if (x < bw && C[y * bw + x]) r++; else if (r) { runs.push(r); r = 0; } } }
+  runs.sort((a, b) => a - b);
+  const sw = Math.max(2, runs[runs.length >> 1] || 2);
+  // the outer layer of the component (pixels next to the outside): mostly the loop
+  const pts = [];
+  for (let k = 0; k < n; k++) if (C[k]) {
+    const x = k % bw, y = (k / bw) | 0;
+    let edge = false;
+    for (let dy = -gap - 1; dy <= gap + 1 && !edge; dy++) for (let dx = -gap - 1; dx <= gap + 1 && !edge; dx++) {
+      const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= bw || yy >= bh || dist[yy * bw + xx] === 0) edge = true;
+    }
+    if (edge) pts.push(x, y);
+  }
+  if (pts.length < 40) return null;
+  // fit an upright ellipse A x^2 + B y^2 + C x + D y = 1 to the layer, then refit on the points near it
+  let E = fitEllipse(pts, null);
+  const tol = sw * 0.9 + 1.5;
+  const sched = [3, 2.5, 2, 1.6, 1.3, 1.1, 1.1];
+  for (let it = 0; it < sched.length && E; it++) {
+    const sel = [];
+    for (let i = 0; i < pts.length; i += 2) if (ellDist(E, pts[i], pts[i + 1]) < tol * sched[it]) sel.push(pts[i], pts[i + 1]);
+    if (sel.length < 30) return null;
+    E = fitEllipse(sel);
+  }
+  if (!E) return null;
+  // must be a loop round the component (not a small curve of a letter), seen all the way round
+  if (E.a < 0.3 * cw || E.b < 0.3 * ch || E.a > 0.75 * cw + 4 * sw || E.b > 0.75 * ch + 4 * sw) return null;
+  // seen all the way round as a continuous stroke: every angle sector needs a stretch of ink on the curve
+  const bins = new Float64Array(48), per = Math.PI * (3 * (E.a + E.b) - Math.sqrt((3 * E.a + E.b) * (E.a + 3 * E.b)));
+  for (let k = 0; k < n; k++) if (C[k]) {
+    const x = k % bw, y = (k / bw) | 0;
+    if (ellDist(E, x, y) < tol) bins[Math.floor(((Math.atan2((y - E.cy) / E.b, (x - E.cx) / E.a) + Math.PI) / (2 * Math.PI)) * 48) % 48]++;
+  }
+  const need = 0.35 * (per / 48) * Math.min(sw, 4);
+  let cov = 0; for (const v of bins) if (v >= need) cov++;
+  // a pen loop is thin for its size; a bold printed O, D or e is not
+  if (cov < 0.66 * 48 || E.b < 0.6 * printH || sw > 0.26 * Math.min(E.a, E.b)) return null;
+  // A hand-drawn loop is not a perfect ellipse: follow its centre line with a radius per angle
+  // sector. Where a printed letter outside touches the loop, the outer edge is the letter's, so the
+  // inner edge of the loop (next to the hole inside) is used first, the outer edge only where there is none.
+  const S = 72, rin = Array.from({ length: S }, () => []), rout = Array.from({ length: S }, () => []);
+  const secOf = (u, v) => Math.floor(((Math.atan2(v, u) + Math.PI) / (2 * Math.PI)) * S) % S;
+  const half = (u, v, r) => (sw / 2) * r / Math.hypot(E.a * u, E.b * v);   // half a stroke in radius units
+  for (let i = 0; i < pts.length; i += 2) {
+    const x = pts[i], y = pts[i + 1];
+    if (ellDist(E, x, y) > 1.6 * tol) continue;
+    const u = (x - E.cx) / E.a, v = (y - E.cy) / E.b, r = Math.hypot(u, v);
+    rout[secOf(u, v)].push(r - half(u, v, r));
+  }
+  for (let k = 0; k < n; k++) if (C[k]) {
+    const x = k % bw, y = (k / bw) | 0;
+    let nearHole = false;
+    for (let dy = -gap - 1; dy <= gap + 1 && !nearHole; dy++) for (let dx = -gap - 1; dx <= gap + 1 && !nearHole; dx++) {
+      const xx = x + dx, yy = y + dy; if (xx >= 0 && yy >= 0 && xx < bw && yy < bh && !D[yy * bw + xx] && dist[yy * bw + xx] < 0) nearHole = true;
+    }
+    if (!nearHole || ellDist(E, x, y) > 2 * tol) continue;
+    const u = (x - E.cx) / E.a, v = (y - E.cy) / E.b, r = Math.hypot(u, v);
+    rin[secOf(u, v)].push(r + half(u, v, r));
+  }
+  const pick = (a, f) => a.length ? a.sort((p, q) => p - q)[Math.min(a.length - 1, Math.floor(a.length * f))] : NaN;
+  let rho = rin.map((a, i) => { const v = pick(a, 0.8); return isNaN(v) ? pick(rout[i], 0.5) : v; });
+  if (rho.every(isNaN)) rho = rho.map(() => 1);
+  for (let i = 0; i < S; i++) if (isNaN(rho[i])) {          // fill gaps from the nearest sectors
+    let j = 1; while (j < S && isNaN(rho[(i + j) % S]) && isNaN(rho[(i - j + S) % S])) j++;
+    const a1 = rho[(i + j) % S], a2 = rho[(i - j + S) % S]; rho[i] = isNaN(a1) ? a2 : isNaN(a2) ? a1 : (a1 + a2) / 2;
+  }
+  for (let pass = 0; pass < 2; pass++) rho = rho.map((v, i) => (rho[(i + S - 2) % S] + rho[(i + S - 1) % S] + 2 * v + rho[(i + 1) % S] + rho[(i + 2) % S]) / 6);
+  const R = { E, rho, S };
+  const rdist = (X, Y) => ringDist(R, X, Y);
+  // on the text row the loop crosses letters: take only the stroke itself there
+  const tolIn = 0.6 * sw + 1;
+  // erase: pixels on the loop, and pixels outside it above / below the text row
+  const ring = new Uint8Array(cw * ch);
+  let rn = 0, cn = 0;
+  for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) {
+    const k = (y + P) * bw + (x + P); if (!C[k]) continue; cn++;
+    const X = x + P, Y = y + P;
+    const d = rdist(X, Y), inside = Math.hypot((X - E.cx) / E.a, (Y - E.cy) / E.b) < R.rho[sector(R, X, Y)];
+    const inRow = Math.abs(y + by0 - rowCy) <= 0.55 * printH;
+    if (d < (inRow ? tolIn : tol) || (!inside && !inRow)) { ring[y * cw + x] = 1; rn++; }   // outside but on the text row: next letter
+  }
+  return { ring, rn, cn, tol, tolIn, rowCy, R: { E: { cx: E.cx - P + bx0, cy: E.cy - P + by0, a: E.a, b: E.b }, rho, S } };
+}
+function sector(R, x, y) {
+  const { E, S } = R;
+  return Math.floor(((Math.atan2((y - E.cy) / E.b, (x - E.cx) / E.a) + Math.PI) / (2 * Math.PI)) * S) % S;
+}
+// distance of a point from the traced loop (radius profile around the fitted ellipse)
+function ringDist(R, x, y) {
+  const { E } = R, u = (x - E.cx) / E.a, v = (y - E.cy) / E.b, r = Math.hypot(u, v);
+  if (r < 1e-6) return 1e9;
+  const t = R.rho[sector(R, x, y)], scale = Math.hypot(E.a * u, E.b * v) / r;   // pixels per unit radius here
+  return Math.abs(r - t) * scale;
+}
+function fitEllipse(p) {
+  // least squares for A x^2 + B y^2 + C x + D y = 1 (coordinates centred for stability)
+  let mx = 0, my = 0; const m = p.length / 2; for (let i = 0; i < p.length; i += 2) { mx += p[i]; my += p[i + 1]; } mx /= m; my /= m;
+  const S = Array.from({ length: 4 }, () => new Float64Array(5));
+  for (let i = 0; i < p.length; i += 2) {
+    const x = p[i] - mx, y = p[i + 1] - my, v = [x * x, y * y, x, y];
+    for (let r = 0; r < 4; r++) { for (let c = 0; c < 4; c++) S[r][c] += v[r] * v[c]; S[r][4] += v[r]; }
+  }
+  for (let c = 0; c < 4; c++) {               // Gauss-Jordan
+    let piv = c; for (let r = c + 1; r < 4; r++) if (Math.abs(S[r][c]) > Math.abs(S[piv][c])) piv = r;
+    [S[c], S[piv]] = [S[piv], S[c]]; if (Math.abs(S[c][c]) < 1e-12) return null;
+    for (let r = 0; r < 4; r++) if (r !== c) { const f = S[r][c] / S[c][c]; for (let k = c; k < 5; k++) S[r][k] -= f * S[c][k]; }
+  }
+  const A = S[0][4] / S[0][0], B = S[1][4] / S[1][1], Cc = S[2][4] / S[2][2], D = S[3][4] / S[3][3];
+  if (!(A > 0 && B > 0)) return null;
+  const cx = -Cc / (2 * A), cy = -D / (2 * B), F = 1 + A * cx * cx + B * cy * cy;
+  if (!(F > 0)) return null;
+  return { cx: cx + mx, cy: cy + my, a: Math.sqrt(F / A), b: Math.sqrt(F / B) };
+}
+// approximate distance of a point from the ellipse curve (first-order, Sampson)
+function ellDist(E, x, y) {
+  const dx = x - E.cx, dy = y - E.cy, a2 = E.a * E.a, b2 = E.b * E.b;
+  const f = dx * dx / a2 + dy * dy / b2 - 1, g = 2 * Math.sqrt(dx * dx / (a2 * a2) + dy * dy / (b2 * b2));
+  return g > 0 ? Math.abs(f) / g : 1e9;
+}
+
 /* Connected components (8-way) with union-find. Returns labels (0 = background) and count. */
 function label(mask, w, h) {
   const parent = new Int32Array(w * h + 1);
@@ -467,6 +613,20 @@ function clean(img, st) {
   }
   // Is something of height hh centred at cy sitting on a row of printed text, at print size?
   const rowFit = (cy, hh) => rowsP.some(r => Math.abs(r.cy - cy) < 0.5 * r.h && hh <= 1.3 * r.h);
+  // Lines of print the recogniser was unsure about (low confidence, e.g. a faint or bold line):
+  // words of print size that sit in a straight row with two or more others count too, locally.
+  const rowsW = [];
+  if (st.words) {
+    const cand = st.words.filter(q => q[4] >= 20 && q[4] < 60 && q[3] - q[1] >= 0.7 * printH && q[3] - q[1] <= 1.4 * printH && q[2] - q[0] >= 0.8 * printH);
+    const all = st.words.filter(q => q[4] >= 20 && q[3] - q[1] >= 0.6 * printH && q[3] - q[1] <= 1.5 * printH);
+    for (const q of cand) {
+      const cy = (q[1] + q[3]) / 2;
+      let n = 0;
+      for (const o of all) if (o !== q && Math.abs((o[1] + o[3]) / 2 - cy) < 0.3 * printH && Math.abs(Math.max(o[0], q[0]) - Math.min(o[2], q[2])) < 12 * printH) n++;
+      if (n >= 2) rowsW.push({ cy, h: q[3] - q[1], x0: q[0], x1: q[2] });
+    }
+  }
+  const rowFitWeak = (cx, cy, hh) => rowsW.some(r => Math.abs(r.cy - cy) < 0.45 * r.h && hh <= 1.25 * r.h && cx >= r.x0 - 0.5 * printH && cx <= r.x1 + 0.5 * printH);
   // ...and right next to a printed word (a letter or bracket the recogniser missed)
   const rowFitNear = (cy, hh, x0, x1) => rowsP.some(r => Math.abs(r.cy - cy) < 0.45 * r.h && hh <= 1.25 * r.h &&
     x0 < r.x1 + 4 * r.h && x1 > r.x0 - 4 * r.h);
@@ -568,7 +728,7 @@ function clean(img, st) {
         for (const q of st.words) {
           const hh = q[3] - q[1];
           if (q[3] < l.y0 - 0.7 * printH || q[3] > l.y1 + 0.5 * printH || q[2] < l.x0 || q[0] > l.x1) continue;
-          if (!(q[4] >= 60 || (printStart && rowFit((q[1] + q[3]) / 2, hh))) || hh > 1.5 * printH) continue;
+          if (!(q[4] >= 60 || (printStart && rowFit((q[1] + q[3]) / 2, hh)) || rowsW.some(r => r.x0 === q[0] && r.cy === (q[1] + q[3]) / 2)) || hh > 1.5 * printH) continue;
           segs2.push([Math.max(l.x0, q[0]), Math.min(l.x1, q[2])]);
         }
         segs2.sort((a, b) => a[0] - b[0]);
@@ -577,8 +737,25 @@ function clean(img, st) {
         if (cov > 0.45 * (l.x1 - l.x0 + 1)) continue;
       }
       l.answer = true; answerLines++;
-      for (let y = Math.max(0, l.y0 - bandUp); y <= Math.min(h - 1, l.y1 + bandDown); y++)
-        for (let x = Math.max(0, l.x0 - m); x <= Math.min(w - 1, l.x1 + m); x++) answerMask[y * w + x] = 1;
+      // The feet of printed letters right after the blank can join the line, so the line looks
+      // longer than it is: stop the band where a recognised printed word starts.
+      let ax0 = l.x0 - m, ax1 = l.x1 + m;
+      if (hasWords) for (const q of st.words) {
+        const hh = q[3] - q[1];
+        if (q[4] < 40 || hh > 1.5 * printH || hh < 0.5 * printH || q[3] < l.y0 - 0.6 * printH || q[1] > l.y0) continue;
+        if (q[2] - q[0] < 0.8 * printH) continue;
+        // a confidently read word starting well inside the line (answers start near the line's start)
+        if (q[4] >= 50 && q[0] > l.x0 + 3 * printH && q[0] < ax1) ax1 = Math.min(ax1, q[0] - 2);
+      }
+      // and do not reach up into the line of print above the blank
+      let top = l.y0 - bandUp;
+      if (hasWords) for (const q of st.words) {
+        const hh = q[3] - q[1];
+        if (q[3] >= l.y0 - 0.6 * printH || q[3] < top || q[2] < ax0 || q[0] > ax1 || hh > 1.5 * printH) continue;
+        if (q[4] >= 60 || rowsW.some(r => r.x0 === q[0] && r.cy === (q[1] + q[3]) / 2)) top = Math.max(top, q[3] + 2);
+      }
+      for (let y = Math.max(0, top); y <= Math.min(h - 1, l.y1 + bandDown); y++)
+        for (let x = Math.max(0, ax0); x <= Math.min(w - 1, ax1); x++) answerMask[y * w + x] = 1;
     }
     // keep the line pixels themselves (thickened by 1px)
     const keepLine = dilate(lineMask, w, h, 1);
@@ -607,6 +784,37 @@ function clean(img, st) {
       for (let y = Math.max(0, Math.round(cy - r)); y <= Math.min(h - 1, Math.round(cy + r)); y++)
         for (let x = Math.max(0, q[0] - Math.round(0.3 * hh)); x <= Math.min(w - 1, q[2] + Math.round(0.3 * hh)); x++) rowMask[y * w + x] = 1;
     }
+    // Circles drawn round a printed word or option letter: find the loop (an ellipse fitted to the
+    // outer edge of the blob), erase the ink on that curve and the loop's tails above / below the
+    // text row. The letters inside, and a neighbouring letter the loop runs through, stay.
+    const ringErase = new Uint8Array(N);
+    {
+      const { lab, count } = label(rest, w, h);
+      const x0 = new Int32Array(count + 1).fill(1e9), y0 = new Int32Array(count + 1).fill(1e9), x1 = new Int32Array(count + 1).fill(-1), y1 = new Int32Array(count + 1).fill(-1);
+      for (let k = 0; k < N; k++) {
+        const l = lab[k]; if (!l) continue; const x = k % w, y = (k / w) | 0;
+        if (x < x0[l]) x0[l] = x; if (x > x1[l]) x1[l] = x; if (y < y0[l]) y0[l] = y; if (y > y1[l]) y1[l] = y;
+      }
+      const gap = Math.max(2, Math.round(0.1 * printH));
+      for (let l = 1; l <= count; l++) {
+        const bw2 = x1[l] - x0[l] + 1, bh2 = y1[l] - y0[l] + 1, cyc = (y0[l] + y1[l]) / 2;
+        if (bh2 < 1.05 * printH || bh2 > 3.2 * printH || bw2 < 0.8 * printH || bw2 > 9 * printH) continue;
+        let rowCy = cyc, bd = 1e9;
+        for (const rr of rowsP) { const dd = Math.abs(rr.cy - cyc); if (dd < bd && rr.x1 > x0[l] - 6 * printH && rr.x0 < x1[l] + 6 * printH) { bd = dd; rowCy = rr.cy; } }
+        if (bd > 0.7 * printH) continue;                                       // not on a line of print
+        const r = ringOf(lab, l, w, x0[l], y0[l], x1[l], y1[l], gap, printH, rowCy);
+        if (!r) continue;
+        const cw = bw2;
+        for (let y = y0[l]; y <= y1[l]; y++) for (let x = x0[l]; x <= x1[l]; x++) if (r.ring[(y - y0[l]) * cw + (x - x0[l])]) ringErase[y * w + x] = 1;
+        const E = r.R.E, mx = Math.max(...r.R.rho), m = Math.ceil(r.tol) + 1;
+        for (let y = Math.max(0, Math.floor(E.cy - E.b * mx - m)); y <= Math.min(h - 1, Math.ceil(E.cy + E.b * mx + m)); y++)
+          for (let x = Math.max(0, Math.floor(E.cx - E.a * mx - m)); x <= Math.min(w - 1, Math.ceil(E.cx + E.a * mx + m)); x++) {
+            const k = y * w + x; if (!rest[k]) continue; const dd = ringDist(r.R, x, y);
+            if (dd < (Math.abs(y - rowCy) <= 0.55 * printH ? r.tolIn : r.tol)) ringErase[k] = 1;
+          }
+      }
+      for (let k = 0; k < N; k++) if (ringErase[k]) rest[k] = 0;
+    }
     const { lab, count } = label(rest, w, h);
     const x0 = new Int32Array(count + 1).fill(1e9), y0 = new Int32Array(count + 1).fill(1e9), x1 = new Int32Array(count + 1).fill(-1), y1 = new Int32Array(count + 1).fill(-1);
     const cnt = new Int32Array(count + 1), inS = new Int32Array(count + 1), inBand = new Int32Array(count + 1), outRow = new Int32Array(count + 1);
@@ -628,9 +836,9 @@ function clean(img, st) {
       if (inS[l] > 0 && outRow[l] > 0.45 * cnt[l] && bh2 > 0.9 * printH) { markC[l] = 1; continue; }
       if (inS[l] >= 0.3 * cnt[l] && bh2 <= 1.6 * printH) { keepC[l] = 1; continue; }   // part of a printed word
       if (inBand[l] > 0.2 * cnt[l]) continue;                                 // written on a blank line
-      if (bw2 <= 4 * printH && rowFit((y0[l] + y1[l]) / 2, bh2)) keepC[l] = 1; // missed bit of print
+      if (bw2 <= 4 * printH && (rowFit((y0[l] + y1[l]) / 2, bh2) || rowFitWeak((x0[l] + x1[l]) / 2, (y0[l] + y1[l]) / 2, bh2))) keepC[l] = 1; // missed bit of print
     }
-    smartErase = new Uint8Array(N);
+    smartErase = ringErase;
     for (let k = 0; k < N; k++) {
       if (!rest[k] || picture[k] || keepC[lab[k]]) continue;
       const l = lab[k];

@@ -1,7 +1,7 @@
 // Offline support: cache the app files, serve them cache-first, update in the background.
 // The text-recognition engine and language file (vendor/tesseract/core, lang) are cached the first
 // time they are used.
-const CACHE = 'worksheet-cleaner-v3';
+const CACHE = 'worksheet-cleaner-v4';
 const FILES = [
   './', 'index.html', 'manifest.webmanifest', 'css/app.css',
   'js/app.js', 'js/db.js', 'js/worker.js', 'js/ocr.js', 'js/digits.js', 'js/digits.json',
