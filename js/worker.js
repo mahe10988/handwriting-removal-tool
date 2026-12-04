@@ -642,14 +642,20 @@ function clean(img, st) {
     const bandUp = Math.round((st.bandHeight ?? 80) * scale), bandDown = hasWords ? 0 : Math.round(16 * scale);
     const dark = new Uint8Array(N);
     for (let k = 0; k < N; k++) if (L[k] < 150 && !inkGrown[k]) dark[k] = 1;
-    // horizontal runs (tolerate 3 px gaps) -> per-row segments
+    // horizontal runs (tolerate 3 px gaps) -> per-row segments. A photo taken at a slight angle
+    // leaves lines a little slanted, so look 2 rows up and down for the run.
+    const darkV = new Uint8Array(N);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const k = y * w + x; if (!dark[k]) continue;
+      for (let dy = -2; dy <= 2; dy++) { const yy = y + dy; if (yy >= 0 && yy < h) darkV[yy * w + x] = 1; }
+    }
     const segs = [];
     for (let y = 0; y < h; y++) {
       let x = 0; const row = y * w;
       while (x < w) {
         if (!dark[row + x]) { x++; continue; }
         let x1 = x, gap = 0, end = x;
-        while (x1 < w && gap <= 3) { if (dark[row + x1]) { end = x1; gap = 0; } else gap++; x1++; }
+        while (x1 < w && gap <= 3) { if (darkV[row + x1]) { if (dark[row + x1]) end = x1; else end = Math.max(end, x1); gap = 0; } else gap++; x1++; }
         if (end - x + 1 >= minLen) segs.push([y, x, end]);
         x = end + 1;
       }
@@ -674,6 +680,12 @@ function clean(img, st) {
       }
       return t ? n / t : 0;
     };
+    // a line that carries straight on into another one (a gap where a letter or a box stroke
+    // crosses it) is part of a long rule or box border, not a blank to fill in
+    const cy = (l) => (l.y0 + l.y1) / 2;
+    for (const l of lines) for (const o of lines) if (o !== l && Math.abs(cy(o) - cy(l)) < 6 * scale &&
+      ((o.x0 - l.x1 >= -2 && o.x0 - l.x1 <= 15 * scale) || (l.x0 - o.x1 >= -2 && l.x0 - o.x1 <= 15 * scale)) &&
+      (o.x1 - o.x0) + (l.x1 - l.x0) > 0.6 * w) { l.rule = true; break; }
     for (const l of lines) {
       let px = 0; for (const r of l.rows) px += r[2] - r[1] + 1;
       if (px / (l.x1 - l.x0 + 1) > maxThick) continue;        // thick bar, not an answer line
@@ -700,7 +712,7 @@ function clean(img, st) {
         if (okL) edge = Math.max(edge, colInk(l.x0 + o, yL - up, yL - 6), colInk(l.x0 + o, yL + 6, yL + up));
         if (okR) edge = Math.max(edge, colInk(l.x1 - o, yR - up, yR - 6), colInk(l.x1 - o, yR + 6, yR + up));
       }
-      if (edge > 0.8) continue;
+      if (edge > 0.8 || l.rule) continue;
       if (l.x1 - l.x0 > 0.85 * w) continue;                    // full-width rule, not a blank
       const m = Math.round(3 * scale);
       // What is written above the line? Printed (underlined) words are darker and crisper
@@ -728,13 +740,13 @@ function clean(img, st) {
         for (const q of st.words) {
           const hh = q[3] - q[1];
           if (q[3] < l.y0 - 0.7 * printH || q[3] > l.y1 + 0.5 * printH || q[2] < l.x0 || q[0] > l.x1) continue;
-          if (!(q[4] >= 60 || (printStart && rowFit((q[1] + q[3]) / 2, hh)) || rowsW.some(r => r.x0 === q[0] && r.cy === (q[1] + q[3]) / 2)) || hh > 1.5 * printH) continue;
+          if (!(q[4] >= 60 || (printStart && rowFit((q[1] + q[3]) / 2, hh))) || hh > 1.5 * printH) continue;
           segs2.push([Math.max(l.x0, q[0]), Math.min(l.x1, q[2])]);
         }
         segs2.sort((a, b) => a[0] - b[0]);
         let cov = 0, end = -1;
         for (const [a0, a1] of segs2) { if (a1 <= end) continue; cov += a1 - Math.max(a0, end + 1) + 1; end = a1; }
-        if (cov > 0.45 * (l.x1 - l.x0 + 1)) continue;
+        if (cov > 0.35 * (l.x1 - l.x0 + 1)) continue;
       }
       l.answer = true; answerLines++;
       // The feet of printed letters right after the blank can join the line, so the line looks
@@ -751,7 +763,7 @@ function clean(img, st) {
       let top = l.y0 - bandUp;
       if (hasWords) for (const q of st.words) {
         const hh = q[3] - q[1];
-        if (q[3] >= l.y0 - 0.6 * printH || q[3] < top || q[2] < ax0 || q[0] > ax1 || hh > 1.5 * printH) continue;
+        if (q[3] >= l.y0 - 0.6 * printH || q[3] < top || q[2] < ax0 || q[0] > ax1 || hh > 2 * printH) continue;
         if (q[4] >= 60 || rowsW.some(r => r.x0 === q[0] && r.cy === (q[1] + q[3]) / 2)) top = Math.max(top, q[3] + 2);
       }
       for (let y = Math.max(0, top); y <= Math.min(h - 1, l.y1 + bandDown); y++)
@@ -878,7 +890,7 @@ function clean(img, st) {
       if (L[k] >= paperCut - 10) r = g = b = 255;
     } else { r = g = b = tone[L[k]]; }
     bd[i] = r; bd[i + 1] = g; bd[i + 2] = b; bd[i + 3] = 255;
-    const erase = (inkMask[k] || (inkGrown[k] && L[k] > 110 && !(strong && strong[k]))) || (smartErase ? smartErase[k] : (pencil[k] || answerMask[k]));
+    const erase = (inkMask[k] || (inkGrown[k] && L[k] > 110 && !(strong && strong[k]))) || (smartErase ? (smartErase[k] || (answerMask[k] && L[k] >= 200)) : (pencil[k] || answerMask[k]));
     if (erase || (ocrLines && ocrLines[k])) { cd[i] = cd[i + 1] = cd[i + 2] = 255; }
     else { cd[i] = r; cd[i + 1] = g; cd[i + 2] = b; }
     cd[i + 3] = 255;
