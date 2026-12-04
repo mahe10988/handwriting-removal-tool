@@ -24,15 +24,23 @@
       <h1>Worksheet Cleaner</h1>
       <button class="icon-btn" id="btn-help" aria-label="Help">?</button>
     </header>
+    <div class="filters">
+      <select id="f-subject" aria-label="Subject"><option value="">All subjects</option></select>
+      <select id="f-type" aria-label="Type"><option value="">All types</option><option>Test</option><option>Homework</option><option>Classwork</option><option>Worksheet</option><option>Other</option></select>
+      <label class="date-f">From <input type="date" id="f-from"></label>
+      <label class="date-f">To <input type="date" id="f-to"></label>
+      <button id="f-clear" class="text-btn" hidden>Clear</button>
+    </div>
     <main class="scroll">
       <div id="sheet-list" class="sheet-list"></div>
       <div id="empty-home" class="empty">
         <p class="big">No worksheets yet</p>
-        <p>Tap <b>New worksheet</b>, photograph the sheet on a darker table, and the app will remove the answers and the teacher's red marks.</p>
+        <p>Tap <b>New test</b> and photograph every page of the test one after another. The app straightens them, reads the subject from the header, removes the answers and the teacher's marks, and saves them together.</p>
       </div>
     </main>
     <footer class="actions">
-      <button class="primary wide" id="btn-new">+ New worksheet</button>
+      <button class="primary wide" id="btn-new">&#128247; New test (scan pages)</button>
+      <button id="btn-new-photos">&#128444; From photos</button>
     </footer>
   </section>
 
@@ -48,7 +56,12 @@
         <select id="sheet-type" aria-label="Type">
           <option>Test</option><option>Homework</option><option>Classwork</option><option>Worksheet</option><option>Other</option>
         </select>
-        <input id="sheet-subject" placeholder="Subject (optional)" aria-label="Subject">
+        <input id="sheet-subject" placeholder="Subject" aria-label="Subject" list="subject-list">
+        <datalist id="subject-list"></datalist>
+      </div>
+      <div class="sheet-meta">
+        <label class="date-f grow">Test date <input type="date" id="sheet-date"></label>
+        <span id="sheet-auto" class="muted"></span>
       </div>
       <div id="page-grid" class="page-grid"></div>
       <div id="empty-sheet" class="empty">
@@ -57,11 +70,22 @@
       </div>
     </main>
     <footer class="actions">
-      <button id="btn-camera">&#128247; Camera</button>
+      <button id="btn-camera">&#128247; Scan pages</button>
       <button id="btn-gallery">&#128444; Photos</button>
       <button class="primary" id="btn-print">&#128424; Print / PDF</button>
     </footer>
   </section>
+
+  <!-- multi-page capture bar -->
+  <div id="capture-bar" class="capture-bar" hidden>
+    <div class="cap-info"><b id="cap-count">0 pages</b> captured <span class="muted">Turn the sheet over or take the next one</span></div>
+    <div id="cap-thumbs" class="cap-thumbs"></div>
+    <div class="cap-actions">
+      <button id="cap-cancel">Cancel</button>
+      <button id="cap-next">&#128247; Next page</button>
+      <button id="cap-done" class="primary">Done &#10003;</button>
+    </div>
+  </div>
 
   <!-- CROP: adjust the four corners -->
   <section id="screen-crop" class="screen dark">
@@ -106,6 +130,7 @@
       </div>
       <div class="tab-body active" id="tab-clean">
         <div class="toggles">
+          <label class="chip"><input type="checkbox" id="s-smart" checked><span>Keep only print</span></label>
           <label class="chip"><input type="checkbox" id="s-lines" checked><span>Answers on lines</span></label>
           <label class="chip"><input type="checkbox" id="s-red" checked><span>Red ink</span></label>
           <label class="chip"><input type="checkbox" id="s-pencil" checked><span>Pencil</span></label>
@@ -150,7 +175,8 @@
         <li>Put the worksheet flat on a <b>darker</b> table, in daylight or under a bright lamp. Avoid your own shadow.</li>
         <li>Hold the phone straight above the sheet so the whole page fits with a little table showing round it.</li>
         <li>Check the four corners, then tap <b>Next</b>.</li>
-        <li>The app removes red ink, blue pen, light pencil and answers written on fill-in-the-blank lines automatically. Use the sliders if something is left or too much is removed.</li>
+        <li>For a test with several pages tap <b>New test</b>, photograph page 1, tap <b>Next page</b>, photograph page 2 (or the back side), and so on. Tap <b>Done</b> and every page is cleaned and saved together.</li>
+        <li>The app reads the printed words on the sheet (on the phone, offline) and keeps only those, plus lines, boxes and pictures. Your child's answers, ticks, crosses, True/False and the teacher's red marks are removed.</li>
         <li>Dark pencil or black pen in other places (ticks, circles, answers in boxes) looks like print, so remove it with the <b>Eraser</b> tab. <b>Erase box</b> keeps printed lines and box borders inside the box. <b>Restore</b> brings back anything removed by mistake.</li>
         <li>Pages print in the order shown. For two-sided printing, add the front then the back.</li>
       </ol>

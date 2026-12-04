@@ -15,6 +15,8 @@ Works on Android (Chrome) and iPhone (Safari) as a home-screen app. All photos a
 | `js/app.js` | Screens, camera, corner adjusting, eraser, saving |
 | `js/worker.js` | The image cleaning (runs in the background on the phone) |
 | `js/db.js` | Saves worksheets and pages on the phone (IndexedDB) |
+| `js/ocr.js` | On-phone text recognition: protects printed words, reads subject / type / date from the header |
+| `vendor/tesseract/` | Tesseract.js 7 text-recognition engine and English data (Apache-2.0), bundled so it works offline |
 | `print-module/` | Print options (copies, pages, two-sided, by-hand duplex, A4/Letter) and PDF export |
 | `sw.js`, `manifest.webmanifest`, `icons/` | Make it installable and work offline |
 
@@ -63,22 +65,16 @@ Open your app address on the phone.
 
 ## 4. Using it
 
-1. **New worksheet.** Give it a name, type (Test / Homework / Classwork) and subject.
-2. **Camera** (or **Photos** to pick several pictures at once). Put the sheet on a darker table, good light, no shadow, phone straight above.
-3. **Adjust corners.** Drag the four blue circles onto the paper corners (the magnifier helps). **Rotate** if the photo is sideways. Keep **A4 shape** ticked for normal worksheets. Tap **Next**.
-4. **Auto clean** tab. Removed automatically:
-   - **Answers on lines**: handwriting written on fill-in-the-blank lines (`______`). The line itself is kept.
-   - **Red ink**: teacher's ticks, crosses, marks, scores.
-   - **Pencil**: light grey pencil anywhere.
-   - **Blue pen** (and **Green ink** if you switch it on).
-   Use **Pencil removal** if pencil is left (move right) or printed text breaks up (move left). **Print darkness** makes the print bolder.
-5. **Eraser** tab for what is left (ticks over printed words, circled options, answers in boxes, black pen):
-   - **Erase box**: drag a rectangle over an answer. Everything inside is wiped **except straight printed lines and box borders**, so the blank line stays. This is the fastest tool.
-   - **Erase**: paint over small marks with your finger.
-   - **Restore**: paint to bring back print that was removed by mistake.
-   - **Move**, or two fingers: move and zoom (also the − / + buttons). **Undo** steps back. Hold **Hold: original** to compare with the photo.
-6. **Save.** Add the back side next, so pages print front, back, front, back.
-7. Use ◀ ▶ to reorder pages, **Edit** to touch up again later, 🗑 to delete.
+1. **New test (scan pages).** The camera opens. Photograph page 1, tap **Next page**, photograph the back side or the next sheet, and so on. Tap **Done**. (Or **From photos** to pick pictures you already took.)
+2. Every page is straightened, cleaned and saved in that order. This takes a few seconds per page. The very first time the app also loads its text-recognition files (about 15 MB, once, then it works offline).
+3. The app **reads the printed header** and fills in the **subject** (EVS, English, Maths, Science, Social Studies, Hindi, Tamil, Computer, GK, …), the **type** (Test, Worksheet, Homework, Classwork), the lesson for the name, and the date if it is printed. It says "Read from the sheet … Please check". Correct anything with the boxes at the top. Set the **Test date** (defaults to today).
+4. **Home screen**: tests are grouped by subject. Filter by subject, type, and **From / To** test date. **Clear** removes the filters.
+5. **What is removed automatically**: the app finds the printed words on the page (on the phone, offline) and keeps only the print, ruled lines, boxes and pictures. Removed: written answers (also True / False and dark pencil), ticks and crosses (also inside tick boxes), circles, scribbles, the teacher's red marks and scores.
+6. If a page needs a touch-up, tap it (**Edit**):
+   - **Auto clean** tab: **Keep only print** is the main switch. Turn it off to go back to the simpler colour and pencil cleaning.
+   - **Eraser** tab: **Erase box** (keeps straight printed lines inside the box), **Erase**, **Restore** (paints back print that was removed by mistake), **Move**, **Undo**, **Hold: original**.
+7. **Corners** on a page lets you fix the page edges if the automatic edges were wrong (for example on a white table). The page is cleaned again.
+8. Use ◀ ▶ to reorder pages and 🗑 to delete.
 
 ## 5. Printing and saving
 
@@ -97,20 +93,19 @@ A web app cannot switch the printer's two-sided mode or tray by itself. That is 
 
 ---
 
-## 6. What to expect (honest limits of version 1)
+## 6. What to expect (honest limits)
 
-- **Fill-in-the-blank answers, red ink, blue pen and light pencil** are removed automatically. On your two samples most answers on lines and all red marks went away without damaging the print.
-- **Dark pencil that is as dark as the print** (ticks over printed words, circled options, answers not on a line) cannot be told apart from print by the app, so it stays until you use **Erase box** or **Erase**. On your samples that took about one box per remaining answer.
-- An **underlined printed word** (like "box", "language") is protected on purpose, so an answer written on a very short line next to it may need one Erase box.
-- **Automatic corner finding** works best on a darker table. On a white or cluttered table drag the corners yourself.
-- Higher photo resolution gives cleaner results. Use the camera directly instead of photos forwarded through WhatsApp (WhatsApp shrinks them).
-
----
+- Tested on your 4 sample photos: headings, underlines, boxes, the word wall and pictures are kept; most answers, True/False, ticks, crosses in boxes and all red marks are removed.
+- **Photos forwarded through WhatsApp are small and blurry.** The app reads print much better from the phone camera at full size, so scan with **New test** inside the app.
+- Where a tick or circle is drawn **through** a printed word, a letter of that word can be lost or a small piece of the tick can stay. Use **Restore** or **Erase**.
+- Small handwriting that is the same size as the print and sits right next to printed words can be left, because the app would rather keep a little writing than delete print.
+- The subject is read from the header words; if the header does not name the subject, type it once.
+- Automatic page edges work best on a darker, plain table. Use **Corners** otherwise.
 
 ## 7. Updating the app later
 
 1. Replace the changed files in the GitHub repository (Add file → Upload files, same names) or drag the folder onto Netlify again.
-2. In `sw.js` change `worksheet-cleaner-v1` to `-v2` (then `-v3`, …) so phones pick up the new version.
+2. In `sw.js` change `worksheet-cleaner-v2` to `-v3` (then `-v4`, …) so phones pick up the new version.
 3. On the phone, close and reopen the app twice.
 
 Your saved worksheets are kept on the phone through updates. They are deleted only if you remove the app or clear the browser's site data, so print or **Save / share PDF** anything important.
