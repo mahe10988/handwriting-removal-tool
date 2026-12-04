@@ -89,7 +89,7 @@ async function readPage(warped, settings) {
   const c = document.createElement('canvas'); c.width = r.clean.width; c.height = r.clean.height;
   c.getContext('2d').putImageData(r.clean, 0, 0);
   try { return await recognise(c); }
-  catch (err) { console.warn('text recognition failed', err); return { words: null, text: '', header: '' }; }
+  catch (err) { console.warn('text recognition failed', err); return { words: null, text: '', header: '', first: false, section: null, date: null }; }
 }
 async function cleanToCanvas(warped, settings, words) {
   const img = cloneImageData(warped);
@@ -123,7 +123,7 @@ async function buildPage(photoCanvas, corners, settings, pageId) {
       id: pageId || uid(), sheetId: sheet.id,
       photo: await canvasToBlob(photoCanvas, 'image/jpeg', 0.85), corners,
       warped: await canvasToBlob(wc, 'image/jpeg', 0.9), clean: await canvasToBlob(out, 'image/jpeg', 0.9),
-      thumb: await thumbOf(out), settings, ops: [], words: ocr.words, w: out.width, h: out.height, updated: Date.now(),
+      thumb: await thumbOf(out), settings, ops: [], words: ocr.words, info: { first: !!ocr.first, section: ocr.section || null, date: ocr.date || null }, w: out.width, h: out.height, updated: Date.now(),
     },
     header: ocr.header,
   };
@@ -215,7 +215,7 @@ async function saveSheet() { sheet.updated = Date.now(); await db.putSheet(sheet
 $('#sheet-title').onchange = (e) => { sheet.title = e.target.value.trim() || 'Untitled'; sheet.auto = false; saveSheet(); };
 $('#sheet-type').onchange = (e) => { sheet.type = e.target.value; saveSheet(); };
 $('#sheet-subject').onchange = (e) => { sheet.subject = e.target.value.trim(); saveSheet(); };
-$('#sheet-date').onchange = (e) => { sheet.testDate = e.target.value || today(); saveSheet(); };
+$('#sheet-date').onchange = (e) => { sheet.testDate = e.target.value || today(); sheet.dateEdited = true; saveSheet(); };
 $$('[data-back]').forEach(b => b.onclick = () => renderHome());
 
 // Fill in subject / type / title / date from the printed header of the first page.
@@ -230,6 +230,35 @@ function applyHeader(header) {
     if (t.length) { sheet.title = info.lesson ? `${info.subject || ''} ${info.lesson}`.trim() : [info.subject, info.type || sheet.type].filter(Boolean).join(' '); got.push('name'); }
   }
   if (got.length) sheet.autoNote = 'Read from the sheet: ' + got.join(', ') + '. Please check.';
+}
+
+// Test date written on the sheet (DATE field), unless the date was set by hand.
+function applyDate(date) {
+  if (!date || sheet.dateEdited || sheet.dateFromSheet) return false;
+  sheet.testDate = date; sheet.dateFromSheet = true;
+  return true;
+}
+
+// Page order: the page with the school header first, then by section number (I, II, III ...).
+// A page without a section heading stays right after the page it was taken after.
+async function sortPages() {
+  const pages = [];
+  for (const id of sheet.pageIds) pages.push((await db.getPage(id)) || { id });
+  let prev = 0;
+  const keyed = pages.map((p, i) => {
+    const inf = p.info || {};
+    let k;
+    if (inf.first) k = -1;
+    else if (inf.section) k = inf.section;
+    else k = prev + 0.5;
+    if (k > 0) prev = Math.floor(k) === k ? k : prev; // continuation keeps the section of the page before
+    return { id: p.id, k, i };
+  });
+  keyed.sort((a, b) => a.k - b.k || a.i - b.i);
+  const ids = keyed.map(o => o.id);
+  const changed = ids.some((id, i) => id !== sheet.pageIds[i]);
+  sheet.pageIds = ids;
+  return changed;
 }
 
 async function renderPages() {
@@ -253,6 +282,7 @@ async function pageAction(a, i, id) {
   const ids = sheet.pageIds;
   if (a === 'edit') return editPage(id);
   if (a === 'crop') return recropPage(id);
+  if (a === 'up' || a === 'down') sheet.autoOrder = false;
   if (a === 'up' && i > 0) [ids[i - 1], ids[i]] = [ids[i], ids[i - 1]];
   else if (a === 'down' && i < ids.length - 1) [ids[i + 1], ids[i]] = [ids[i], ids[i + 1]];
   else if (a === 'del') {
@@ -301,15 +331,18 @@ async function processFiles(files) {
       const { page, header } = await buildPage(photo, null, settings);
       await db.putPage(page);
       sheet.pageIds.push(page.id);
-      if (sheet.pageIds.length === 1 || !sheet.subject) applyHeader(header);
+      if (sheet.pageIds.length === 1 || !sheet.subject || page.info.first) applyHeader(header);
+      if (applyDate(page.info.date)) sheet.autoNote = (sheet.autoNote ? sheet.autoNote.replace(/\. Please check\.$/, '') + ', ' : 'Read from the sheet: ') + 'test date. Please check.';
       await saveSheet();
       done++;
     } catch (err) { console.error(err); failed++; }
   }
+  let moved = false;
+  if (files.length > 1 && sheet.autoOrder !== false) { moved = await sortPages(); await saveSheet(); }
   busy(false);
   if (navigator.storage && navigator.storage.persist) navigator.storage.persist().catch(() => {});
   await openSheet(sheet.id);
-  toast(failed ? `${done} pages saved, ${failed} could not be read` : `${done} page${done === 1 ? '' : 's'} cleaned and saved. Tap a page to touch it up.`, 4500);
+  toast(failed ? `${done} pages saved, ${failed} could not be read` : `${done} page${done === 1 ? '' : 's'} cleaned and saved${moved ? ', in section order' : ''}. Tap a page to touch it up.`, 4500);
 }
 
 async function pagesForPrint() {
@@ -335,6 +368,9 @@ $('#sheet-menu').onclick = async (e) => {
     if (!sheet.pageIds.length) return toast('Add a page first');
     const pages = await pagesForPrint();
     try { await sharePdf(pages, {}, pdfName()); } catch (err) { if (err.name !== 'AbortError') toast('Could not share: ' + err.message, 5000); }
+  } else if (act === 'sort') {
+    const moved = await sortPages(); sheet.autoOrder = true; await saveSheet(); await renderPages();
+    toast(moved ? 'Pages sorted: header page first, then by section' : 'Pages are already in section order');
   } else if (act === 'dup') {
     const copy = { ...sheet, id: uid(), title: sheet.title + ' (copy)', pageIds: [], created: Date.now(), updated: Date.now() };
     for (const pid of sheet.pageIds) { const p = await db.getPage(pid); if (p) { const np = { ...p, id: uid(), sheetId: copy.id }; await db.putPage(np); copy.pageIds.push(np.id); } }
