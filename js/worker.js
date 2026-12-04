@@ -456,7 +456,7 @@ function clean(img, st) {
     const conf = st.words.filter(q => q[4] >= 60 && q[3] - q[1] > 4);
     const hs = conf.map(q => q[3] - q[1]).sort((a, b) => a - b);
     if (hs.length) printH = hs[hs.length >> 1];
-    rowsP = conf.filter(q => q[3] - q[1] < 2.2 * printH).map(q => ({ cy: (q[1] + q[3]) / 2, h: q[3] - q[1] }));
+    rowsP = conf.filter(q => q[3] - q[1] < 2.2 * printH).map(q => ({ cy: (q[1] + q[3]) / 2, h: q[3] - q[1], x0: q[0], x1: q[2] }));
     strong = new Uint8Array(N);
     const pad = Math.max(2, Math.round(printH * 0.12));
     for (const q of conf) {
@@ -467,6 +467,9 @@ function clean(img, st) {
   }
   // Is something of height hh centred at cy sitting on a row of printed text, at print size?
   const rowFit = (cy, hh) => rowsP.some(r => Math.abs(r.cy - cy) < 0.5 * r.h && hh <= 1.3 * r.h);
+  // ...and right next to a printed word (a letter or bracket the recogniser missed)
+  const rowFitNear = (cy, hh, x0, x1) => rowsP.some(r => Math.abs(r.cy - cy) < 0.45 * r.h && hh <= 1.25 * r.h &&
+    x0 < r.x1 + 4 * r.h && x1 > r.x0 - 4 * r.h);
 
   // 3b. Answers written on fill-in-the-blank lines ("_______").
   // Find long thin horizontal printed lines and clear the handwriting in a band just above
@@ -557,10 +560,15 @@ function clean(img, st) {
         // Underlined printed text (headings, underlined words) is not a blank to fill in:
         // check how much of the line has recognised print-size words sitting on it.
         const segs2 = [];
+        // an underline that starts under a clearly printed word is underlined print (heading);
+        // then less certain words on the same row count as print too
+        const near = (q) => q[3] >= l.y0 - 0.7 * printH && q[3] <= l.y1 + 0.5 * printH;
+        const printStart = st.words.some(q => q[4] >= 60 && near(q) && q[2] - q[0] > 0.8 * printH &&
+          ((q[0] >= l.x0 - printH && q[0] <= l.x0 + 1.5 * printH) || (q[2] >= l.x0 - 0.8 * printH && q[2] <= l.x0 + 0.5 * printH)));
         for (const q of st.words) {
           const hh = q[3] - q[1];
           if (q[3] < l.y0 - 0.7 * printH || q[3] > l.y1 + 0.5 * printH || q[2] < l.x0 || q[0] > l.x1) continue;
-          if (!(q[4] >= 60 || rowFit((q[1] + q[3]) / 2, hh)) || hh > 1.5 * printH) continue;
+          if (!(q[4] >= 60 || (printStart && rowFit((q[1] + q[3]) / 2, hh))) || hh > 1.5 * printH) continue;
           segs2.push([Math.max(l.x0, q[0]), Math.min(l.x1, q[2])]);
         }
         segs2.sort((a, b) => a[0] - b[0]);
@@ -589,26 +597,6 @@ function clean(img, st) {
     // judge the remaining ink blob by blob (lines removed so letters do not merge with underlines)
     const rest = new Uint8Array(N);
     for (let k = 0; k < N; k++) if (ink[k] && !keepL[k]) rest[k] = 1;
-    const { lab, count } = label(rest, w, h);
-    const x0 = new Int32Array(count + 1).fill(1e9), y0 = new Int32Array(count + 1).fill(1e9), x1 = new Int32Array(count + 1).fill(-1), y1 = new Int32Array(count + 1).fill(-1);
-    const cnt = new Int32Array(count + 1), inS = new Int32Array(count + 1), inBand = new Int32Array(count + 1);
-    for (let k = 0; k < N; k++) {
-      const l = lab[k]; if (!l) continue; const x = k % w, y = (k / w) | 0;
-      if (x < x0[l]) x0[l] = x; if (x > x1[l]) x1[l] = x; if (y < y0[l]) y0[l] = y; if (y > y1[l]) y1[l] = y;
-      cnt[l]++; if (strong[k]) inS[l]++; if (answerMask[k]) inBand[l]++;
-    }
-    const keepC = new Uint8Array(count + 1), picture = new Uint8Array(N);
-    const big = 3.6 * printH;
-    for (let l = 1; l <= count; l++) {
-      const bw2 = x1[l] - x0[l] + 1, bh2 = y1[l] - y0[l] + 1;
-      if (bw2 >= big && bh2 >= big && cnt[l] > 0.02 * bw2 * bh2) {          // a drawing / logo
-        for (let y = y0[l]; y <= y1[l]; y++) for (let x = x0[l]; x <= x1[l]; x++) picture[y * w + x] = 1;
-        keepC[l] = 1; continue;
-      }
-      if (inS[l] >= 0.3 * cnt[l] && bh2 <= 1.6 * printH) { keepC[l] = 1; continue; }   // part of a printed word
-      if (inBand[l] > 0.2 * cnt[l]) continue;                                 // written on a blank line
-      if (rowFit((y0[l] + y1[l]) / 2, bh2) && bw2 <= 4 * printH) keepC[l] = 1; // print-size mark on a print row
-    }
     // Text rows of print: where a circle or tick runs through printed letters, keep the part that
     // lies inside the text row so the letters survive (only the loops above / below go).
     const rowMask = new Uint8Array(N);
@@ -617,13 +605,37 @@ function clean(img, st) {
       if (q[4] < 60 || hh >= 1.8 * printH) continue;
       const cy = (q[1] + q[3]) / 2, r = 0.42 * hh;
       for (let y = Math.max(0, Math.round(cy - r)); y <= Math.min(h - 1, Math.round(cy + r)); y++)
-        for (let x = Math.max(0, q[0] - hh); x <= Math.min(w - 1, q[2] + hh); x++) rowMask[y * w + x] = 1;
+        for (let x = Math.max(0, q[0] - Math.round(0.3 * hh)); x <= Math.min(w - 1, q[2] + Math.round(0.3 * hh)); x++) rowMask[y * w + x] = 1;
+    }
+    const { lab, count } = label(rest, w, h);
+    const x0 = new Int32Array(count + 1).fill(1e9), y0 = new Int32Array(count + 1).fill(1e9), x1 = new Int32Array(count + 1).fill(-1), y1 = new Int32Array(count + 1).fill(-1);
+    const cnt = new Int32Array(count + 1), inS = new Int32Array(count + 1), inBand = new Int32Array(count + 1), outRow = new Int32Array(count + 1);
+    for (let k = 0; k < N; k++) {
+      const l = lab[k]; if (!l) continue; const x = k % w, y = (k / w) | 0;
+      if (x < x0[l]) x0[l] = x; if (x > x1[l]) x1[l] = x; if (y < y0[l]) y0[l] = y; if (y > y1[l]) y1[l] = y;
+      cnt[l]++; if (strong[k]) inS[l]++; if (answerMask[k]) inBand[l]++; if (!strong[k] && !rowMask[k]) outRow[l]++;
+    }
+    const keepC = new Uint8Array(count + 1), markC = new Uint8Array(count + 1), picture = new Uint8Array(N);
+    const big = 3.6 * printH;
+    for (let l = 1; l <= count; l++) {
+      const bw2 = x1[l] - x0[l] + 1, bh2 = y1[l] - y0[l] + 1;
+      if (bw2 >= big && bh2 >= big && cnt[l] > 0.02 * bw2 * bh2) {          // a drawing / logo
+        for (let y = y0[l]; y <= y1[l]; y++) for (let x = x0[l]; x <= x1[l]; x++) picture[y * w + x] = 1;
+        keepC[l] = 1; continue;
+      }
+      // Ticks and crosses drawn over printed words: most of the stroke sticks out of the word
+      // box, so it cannot be part of a printed letter -> remove the whole mark.
+      if (inS[l] > 0 && outRow[l] > 0.45 * cnt[l] && bh2 > 0.9 * printH) { markC[l] = 1; continue; }
+      if (inS[l] >= 0.3 * cnt[l] && bh2 <= 1.6 * printH) { keepC[l] = 1; continue; }   // part of a printed word
+      if (inBand[l] > 0.2 * cnt[l]) continue;                                 // written on a blank line
+      if (bw2 <= 4 * printH && rowFit((y0[l] + y1[l]) / 2, bh2)) keepC[l] = 1; // missed bit of print
     }
     smartErase = new Uint8Array(N);
     for (let k = 0; k < N; k++) {
       if (!rest[k] || picture[k] || keepC[lab[k]]) continue;
-      if (strong[k]) continue;
       const l = lab[k];
+      if (markC[l]) { smartErase[k] = 1; continue; }
+      if (strong[k]) continue;
       if (rowMask[k] && !answerMask[k] && inBand[l] <= 0.2 * cnt[l] && y1[l] - y0[l] <= 3 * printH) continue;
       smartErase[k] = 1;
     }

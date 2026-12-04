@@ -15,7 +15,8 @@ Works on Android (Chrome) and iPhone (Safari) as a home-screen app. All photos a
 | `js/app.js` | Screens, camera, corner adjusting, eraser, saving |
 | `js/worker.js` | The image cleaning (runs in the background on the phone) |
 | `js/db.js` | Saves worksheets and pages on the phone (IndexedDB) |
-| `js/ocr.js` | On-phone text recognition: protects printed words, reads subject / type / date from the header |
+| `js/ocr.js` | On-phone text recognition: protects printed words, reads subject / type from the header, the section numbers and the DATE field |
+| `js/digits.js`, `js/digits.json` | Small handwritten-digit reader (trained on the public MNIST digit set) for the date written on the sheet |
 | `vendor/tesseract/` | Tesseract.js 7 text-recognition engine and English data (Apache-2.0), bundled so it works offline |
 | `print-module/` | Print options (copies, pages, two-sided, by-hand duplex, A4/Letter) and PDF export |
 | `sw.js`, `manifest.webmanifest`, `icons/` | Make it installable and work offline |
@@ -66,15 +67,16 @@ Open your app address on the phone.
 ## 4. Using it
 
 1. **New test (scan pages).** The camera opens. Photograph page 1, tap **Next page**, photograph the back side or the next sheet, and so on. Tap **Done**. (Or **From photos** to pick pictures you already took.)
-2. Every page is straightened, cleaned and saved in that order. This takes a few seconds per page. The very first time the app also loads its text-recognition files (about 15 MB, once, then it works offline).
-3. The app **reads the printed header** and fills in the **subject** (EVS, English, Maths, Science, Social Studies, Hindi, Tamil, Computer, GK, …), the **type** (Test, Worksheet, Homework, Classwork), the lesson for the name, and the date if it is printed. It says "Read from the sheet … Please check". Correct anything with the boxes at the top. Set the **Test date** (defaults to today).
+2. Every page is straightened, cleaned and saved together. This takes a few seconds per page. The very first time the app also loads its text-recognition files (about 15 MB, once, then it works offline).
+3. The app **reads the printed header** and fills in the **subject** (EVS, English, Maths, Science, Social Studies, Hindi, Tamil, Computer, GK, …), the **type** (Test, Worksheet, Homework, Classwork), the lesson for the name, and the **test date written next to DATE:** on the sheet (handwritten too, like `17.11.26`). It says "Read from the sheet … Please check". Correct anything with the boxes at the top. If no date can be read, the **Test date** stays at today; a date you change by hand is never overwritten.
+   **Page order**: when you scan several pages, the page with the school name / NAME / ROLL NO header becomes page 1, and the other pages follow the section numbers printed on them (I, II, III, IV …), whatever order you photographed them in. A page without a section heading stays right after the page you took before it. To sort again later use ⋮ → **Sort pages by section**.
 4. **Home screen**: tests are grouped by subject. Filter by subject, type, and **From / To** test date. **Clear** removes the filters.
-5. **What is removed automatically**: the app finds the printed words on the page (on the phone, offline) and keeps only the print, ruled lines, boxes and pictures. Removed: written answers (also True / False and dark pencil), ticks and crosses (also inside tick boxes), circles, scribbles, the teacher's red marks and scores.
+5. **What is removed automatically**: the app finds the printed words on the page (on the phone, offline) and keeps only the print, ruled lines, boxes and pictures. Removed: written answers (also True / False and dark pencil), ticks and crosses made by the child (in tick boxes and over the options of a question), circles, scribbles, the teacher's red marks and scores.
 6. If a page needs a touch-up, tap it (**Edit**):
    - **Auto clean** tab: **Keep only print** is the main switch. Turn it off to go back to the simpler colour and pencil cleaning.
    - **Eraser** tab: **Erase box** (keeps straight printed lines inside the box), **Erase**, **Restore** (paints back print that was removed by mistake), **Move**, **Undo**, **Hold: original**.
 7. **Corners** on a page lets you fix the page edges if the automatic edges were wrong (for example on a white table). The page is cleaned again.
-8. Use ◀ ▶ to reorder pages and 🗑 to delete.
+8. Use ◀ ▶ to reorder pages by hand and 🗑 to delete.
 
 ## 5. Printing and saving
 
@@ -100,12 +102,13 @@ A web app cannot switch the printer's two-sided mode or tray by itself. That is 
 - Where a tick or circle is drawn **through** a printed word, a letter of that word can be lost or a small piece of the tick can stay. Use **Restore** or **Erase**.
 - Small handwriting that is the same size as the print and sits right next to printed words can be left, because the app would rather keep a little writing than delete print.
 - The subject is read from the header words; if the header does not name the subject, type it once.
+- The handwritten date is read digit by digit. Unclear digits can be misread, so check the date shown at the top (the year is taken as the latest year that is not in the future if it cannot be read).
 - Automatic page edges work best on a darker, plain table. Use **Corners** otherwise.
 
 ## 7. Updating the app later
 
 1. Replace the changed files in the GitHub repository (Add file → Upload files, same names) or drag the folder onto Netlify again.
-2. In `sw.js` change `worksheet-cleaner-v2` to `-v3` (then `-v4`, …) so phones pick up the new version.
+2. In `sw.js` change `worksheet-cleaner-v3` to `-v4` (then `-v5`, …) so phones pick up the new version.
 3. On the phone, close and reopen the app twice.
 
 Your saved worksheets are kept on the phone through updates. They are deleted only if you remove the app or clear the browser's site data, so print or **Save / share PDF** anything important.
